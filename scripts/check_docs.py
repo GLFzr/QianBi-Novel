@@ -302,4 +302,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    # Windows CI 重定向 stdout 时可能默认使用 cp1252，无法输出中文核对报告。
+    sys.stdout.reconfigure(encoding="utf-8")
     sys.exit(main())
