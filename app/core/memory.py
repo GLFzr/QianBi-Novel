@@ -359,24 +359,37 @@ def upsert_worldbook_entries(proj: str, num: int, entities: list, rules: list,
     batch, seen = [], set()
     for name, cat, desc in (entities or []):
         key = _norm_name(name)
-        if name and desc and key and key not in seen:
+        # 0.21.0：拦截过短/截断残句/含竖线脏条目（如 B2 截断规则进追加登记）
+        if name and desc and len(key) >= 2 and len(name.strip()) <= 24 \
+                and "｜" not in name and "|" not in name \
+                and not name.strip().endswith("…") and not desc.strip().endswith("…") \
+                and key not in seen:
             seen.add(key)
             batch.append((name.strip(), (cat or "未分类").strip(),
                           " ".join(desc.split())))
     for name, desc in (rules or []):
         key = _norm_name(name)
-        if name and key and key not in seen:
+        if name and len(key) >= 2 and len(name.strip()) <= 30 \
+                and "｜" not in name and "|" not in name \
+                and not name.strip().endswith("…") and not (desc or "").strip().endswith("…") \
+                and key not in seen:
             seen.add(key)
             batch.append((name.strip(), "规则", " ".join((desc or "").split())))
     for name, desc in (revelations or []):
         key = _norm_name(name)
-        if name and desc and key and key not in seen:
+        if name and desc and len(key) >= 2 and len(name.strip()) <= 30 \
+                and "｜" not in name and "|" not in name \
+                and not name.strip().endswith("…") and not desc.strip().endswith("…") \
+                and key not in seen:
             seen.add(key)
             batch.append((name.strip(), "世界观", " ".join(desc.split())))
     evos, evos_seen = [], set()
     for name, field, change in (evolutions or []):
         key = _norm_name(name)
-        if name and field and change and key and (key, field) not in evos_seen:
+        if name and field and change and len(key) >= 2 and len(name.strip()) <= 30 \
+                and "｜" not in name and "|" not in name \
+                and not name.strip().endswith("…") and not change.strip().endswith("…") \
+                and (key, field) not in evos_seen:
             evos_seen.add((key, field))
             evos.append((name.strip(), field.strip(), " ".join(change.split())))
     if not batch and not evos:
@@ -706,3 +719,71 @@ def merge_table_rows(existing: str, delta: str, key_col: int = 0) -> tuple:
         out.append(ln)
     merged = "\n".join(out).rstrip("\n") + "\n" + body + "\n"
     return merged, changed + [r[key_col] if key_col < len(r) else "" for r in appended]
+
+
+# ---------- 0.21.0 追踪写入完整性守卫（根治 B3 时间线/伏笔/上下文腰斩覆写） ----------
+
+def clamp_foreshadow_md(md: str, max_cell: int = 120) -> str:
+    """限制伏笔表单个单元格长度，防止单格无限拼接至 1,592 字挤爆输出上限（兼容转义 \\| 与 max_cell 保护）。"""
+    cap = max(4, int(max_cell or 120))
+    out = []
+    for line in (md or "").splitlines():
+        s = line.strip()
+        if s.startswith("|") and s.endswith("|") and not (set(s.replace("|", "").strip()) <= {"-", ":", " "}):
+            cells = [c.strip() for c in re.split(r"(?<!\\)\|", s.strip("|"))]
+            clamped = [c if len(c) <= cap else c[:cap - 1] + "…" for c in cells]
+            out.append("| " + " | ".join(clamped) + " |")
+        else:
+            out.append(line)
+    return "\n".join(out) + ("\n" if (md or "").endswith("\n") else "")
+
+
+def tracking_write_ok(prev: str, new: str, name: str) -> tuple:
+    """校验待落盘追踪文件是否被输出上限腰斩/异常骤降（堵死闭合短表与残缺尾竖线绕过）。"""
+    n_txt = (new or "").strip()
+    if not n_txt:
+        return False, f"{name} 新内容为空"
+    p_len = len((prev or "").strip())
+    n_len = len(n_txt)
+    lines = [ln.strip() for ln in n_txt.splitlines() if ln.strip()]
+    last_line = lines[-1]
+    is_sep = bool(set(last_line.replace("|", "").strip()) <= {"-", ":", " "})
+    truncated_row = (name in ("伏笔", "时间线")
+                     and last_line.startswith("|")
+                     and not last_line.endswith("|")
+                     and not is_sep)
+    # 0.21.0 P1：检查表格列数残缺（截断在 `|` 分隔符上，如 `| 第1日 | 第1章 |`）
+    if name in ("伏笔", "时间线") and last_line.startswith("|") and last_line.endswith("|") and not is_sep:
+        hdr_cols = 0
+        for ln in lines:
+            if ln.startswith("|") and ln.endswith("|") and not (set(ln.replace("|", "").strip()) <= {"-", ":", " "}):
+                hdr_cols = len(re.split(r"(?<!\\)\|", ln.strip("|")))
+                break
+        cur_cols = len(re.split(r"(?<!\\)\|", last_line.strip("|")))
+        if hdr_cols >= 3 and cur_cols < hdr_cols:
+            return False, f"{name} 末行表格列数残缺（{cur_cols}/{hdr_cols}，疑似截断在竖线处）"
+    # 0.21.0 P1：闭合短表或骤降 >55%（即便末字是句号/竖线）一律拦截
+    severe_drop = (p_len > 600 and n_len < int(p_len * 0.45))
+    abrupt_cut = (last_line in ("-", "*", "•", "|")
+                  or (p_len > 600 and n_len < int(p_len * 0.55)
+                      and last_line[-1] not in "。！？!?…”』」】|）)*`"))
+    if truncated_row:
+        return False, f"{name} 末行表格未闭合（疑似输出截断）：{last_line[:40]}"
+    if severe_drop:
+        return False, f"{name} 体积骤降超过 55%（{p_len}→{n_len} 字，拒绝覆盖旧档）"
+    if abrupt_cut:
+        return False, f"{name} 体积骤降 {p_len}→{n_len} 字且末行未闭合（疑似输出截断）"
+    return True, ""
+
+
+def detect_timeline_chapter_as_day(timeline_md: str, num: int) -> str:
+    """检测时间线中把「章号当成天数」的典型污染（如 B2 `第81日至第127章` / 第4日→第128日）。"""
+    txt = timeline_md or ""
+    m_mix = re.search(r"第\s*\d+\s*日至第?\s*\d+\s*章", txt)
+    if m_mix:
+        return f"混用日数与章号：「{m_mix.group(0)}」"
+    days = [int(d) for d in re.findall(r"第\s*(\d+)\s*日", txt)]
+    for i in range(1, len(days)):
+        if days[i] - days[i - 1] >= 10 and int(num or 0) >= 20 and abs(days[i] - int(num)) <= 3:
+            return f"日数疑似跳变至章号：第{days[i - 1]}日 → 第{days[i]}日（当前第{num}章）"
+    return ""

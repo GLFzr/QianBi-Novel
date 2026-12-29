@@ -32,8 +32,9 @@ G4_PAUSE_AFTER = 2  # 相位看门狗：连续 N 章记账产物缺失 → auto_
 
 # D1 预算宪法出厂值（0.20.3，源自 AI-Novel-Writer generation-harness 的会话级硬顶）：
 # 可被 writing.gen_budget 全量覆盖；0/负值=该轴不设限。
-GEN_BUDGET_DEFAULTS = {"max_calls": 32, "max_total_tokens": 147456,
-                       "max_single_tokens": 32768, "max_minutes": 60}
+# 0.21.0：推理模型默认预算校准（旧 147456/32768 在 B1-B5 实测 98.2% 章节误熔断）。
+GEN_BUDGET_DEFAULTS = {"max_calls": 32, "max_total_tokens": 262144,
+                       "max_single_tokens": 65536, "max_minutes": 60}
 
 
 class GenBudget:
@@ -184,6 +185,9 @@ class Orchestrator(QThread):
         self._pause = threading.Event()
         self._resume_evt = threading.Event()   # 暂停唤醒事件（T3.3：去 0.15s 轮询）
         self._stop = False
+        # 0.20.5：优雅停止（批量驱动按轮限章用）——只在本章完整收尾后生效，
+        # 不掐断落库/追踪四文件/摘要/设定清算（0.20.4 实测 40% 轮末章无记账）
+        self._stop_after_chapter = False
         # 步骤决策门（Step Gates）：每一决策点等待人确认 → 继续/带想法继续/回退重做
         self._gate_evt = threading.Event()     # 门等待事件（置位=人已决策）
         self._gate_idea = ""                   # 人提交的想法（注入下一步/重跑步骤）
@@ -208,8 +212,16 @@ class Orchestrator(QThread):
         # C35 G4 相位看门狗：连续缺失计数与去重游标（章循环收尾维护）
         self._g4_missing_run = 0
         self._g4_last_missing = 0
-        # D1 预算宪法：章生成周期计数器（观察者在 run() 注册；窗口每章重开）
-        self._budget = GenBudget((cfg or {}).get("writing", {}).get("gen_budget"))
+        # D1 预算宪法：0.21.0 C4 按写作槽模型画像自适应选档。
+        # 若 cfg 仍是未改动的出厂 GEN_BUDGET_DEFAULTS，传 None 让模型画像分档真实生效；
+        # 用户显式修改过任一轴则优先尊重用户配置。
+        from . import model_policy as _mp
+        from ..slots import SLOT_WRITING, slot_connection as _slot_conn
+        _wc = _slot_conn(cfg, SLOT_WRITING) or {}
+        _user_gb = (cfg or {}).get("writing", {}).get("gen_budget")
+        if _user_gb == GEN_BUDGET_DEFAULTS:
+            _user_gb = None
+        self._budget = GenBudget(_mp.budget_for_model(_wc.get("model", ""), _user_gb, _wc))
         self._budget_active = False
 
     # ---------- 外部控制 ----------
@@ -237,6 +249,15 @@ class Orchestrator(QThread):
         # 唤醒所有直等中的阻塞点（T3.3）：暂停等待/门等待立即退出并走停止分支
         self._resume_evt.set()
         self._gate_evt.set()
+
+    def request_stop_after_chapter(self):
+        """0.20.5 优雅停止：等本章正文+追踪+摘要+清算全部收尾后，在下一章之前停。
+
+        与 stop() 的区别：stop() 是立即中断（章内任意 checkpoint 都会抛
+        PipelineStopped，记账相位被截断）；本方法只置位，章循环在
+        `_watch_phase_products` 之后检查并 break，保证记账产物齐全。
+        """
+        self._stop_after_chapter = True
 
     def auto_pause(self, reason: str):
         """质量闸门自动暂停（strict 策略）：置暂停位 + 通知 UI，等人处理后续跑"""
@@ -562,6 +583,11 @@ class Orchestrator(QThread):
             # state.anomalies + session_events；阈值随 cfg.usage_alerts 下发
             # （S6a：set_project 迁 core.ledger_view，usage 侧仅门面转发）
             lv.set_project(self.proj, self.cfg)
+            # 0.21.0 T7：Orchestrator 直跑路径同步绑定项目 dialogue_log，消除观测盲区
+            from .. import dialogue_log as _dlog
+            _dl_cfg = (self.cfg or {}).get("dialogue_log") or {}
+            _dlog.configure(self.proj, enabled=_dl_cfg.get("enabled", True),
+                            keep_files=_dl_cfg.get("keep_files", 40))
             project.ensure_tracking_files(self.proj)
             state = st.load_state(self.proj)
             # 恢复上次回退时持久化的用户想法（G2 回退后重启仍携带）
@@ -628,9 +654,52 @@ class Orchestrator(QThread):
                 stages.stage_worldbook_gen(self)
                 self.sig_queue.emit()
 
+            # 0.21.0 E3：幂等自动生成发布物料（设定/简介与标签.md），失败绝不阻断主流程
+            # 使用独立 phase="blurb" 且临时置章号 0，严禁借用 PHASE_CH_SUMMARY 污染记账/成本视图
+            blurb_path = os.path.join(self.proj, "设定", "简介与标签.md")
+            if (bool((self.cfg or {}).get("writing", {}).get("auto_blurb", True))
+                    and not project.read_file(blurb_path).strip()
+                    and project.read_file(os.path.join(self.proj, "大纲", "大纲.md")).strip()):
+                try:
+                    from .. import prompts as _prompts
+                    from ..slots import SLOT_HELPER
+                    stages.set_usage_chapter(0)
+                    _dlog.set_chapter(0)
+                    _idea = project.read_idea_info(self.proj)
+                    _info = project.read_file(os.path.join(self.proj, "设定", "题材定位.md"))[:1500]
+                    _out = project.read_file(os.path.join(self.proj, "大纲", "大纲.md"))[:2500]
+                    _bp = _prompts.BLURB_AND_TAGS_PROMPT.format(
+                        book_name=os.path.basename(self.proj),
+                        genre=_idea.get("genre", "") or "通用",
+                        platform=_idea.get("platform", "") or "通用",
+                        core_setting=_info,
+                        volume_outline=_out)
+                    _bt = stages.clean_llm_output(self.router.client(SLOT_HELPER).chat(
+                        _bp, phase="blurb"))
+                    if _bt.strip():
+                        project.write_file(blurb_path, _bt.strip() + "\n")
+                        self.log("ok", "已自动生成发布物料 → 设定/简介与标签.md")
+                except Exception as _be:  # noqa: BLE001
+                    self.log("warn", f"自动生成发布物料失败（不阻断）：{_be}")
+
+            # 0.21.0 T6：启动前检查历史已落盘但缺记账摘要的章节并尝试补账（不重写正文）
+            _done_for_bf = sorted(project.chapter_nums(self.proj))
+            if _done_for_bf:
+                _missing_bf = [n for n in _done_for_bf if not self._chapter_bookkeeping_ok(n)]
+                for _mn in _missing_bf[:3]:
+                    self.log("warn", f"检测到第 {_mn} 章缺记账产物，尝试启动前补账…")
+                    _dlog.set_chapter(_mn)
+                    stages.backfill_chapter_accounting(self, _mn)
+
             # 计划总章数
             chapter_words = self.cfg.get("writing", {}).get("chapter_word_target", 3000)
             total = state.get("total_chapters", 0) or project.planned_chapters(self.proj, chapter_words)
+            # 0.21.0 P2/P4：A4 章数规划数学对账 ±5%
+            from . import contracts as _contracts
+            _wan = project.read_idea_info(self.proj).get("total_words_wan", 0) or 0
+            _pm = _contracts.validate_chapter_plan_math(_wan, chapter_words, total)
+            if not _pm["ok"]:
+                self.log("warn", f"章数规划对账异常：{'；'.join(_pm['missing'])}")
             if total and state.get("total_chapters") != total:
                 state["total_chapters"] = total
                 st.save_state(self.proj, state)
@@ -646,6 +715,12 @@ class Orchestrator(QThread):
                 self.router.set_preset_params(**stages.preset_param_layers(self.proj))
                 stages.begin_gen_trace(self)   # P2 轨迹容器：本章细纲/正文/审校各次调用都记在这里
                 if num in done_nums:
+                    num += 1
+                    continue
+                # 0.21.0 P0：跳过已被标 chapter_need_human 且无正文文件的章（防 security_audit 续跑无限重撞）
+                _cur_st = st.load_state(self.proj)
+                if st.is_chapter_need_human(_cur_st, num):
+                    self.log("warn", f"第 {num} 章已标「需人工」，续跑自动跳过（修复或清除标记后可重跑）")
                     num += 1
                     continue
                 # D1 预算宪法：本章生成周期窗口重开（细纲批与微循环都在窗口内计数；
@@ -707,20 +782,46 @@ class Orchestrator(QThread):
                 if cs.get("num") == num and cs.get("step_done"):
                     self.log("info", f"第 {num} 章断点续跑：从「{cs.get('step_done')}」之后继续"
                                      f"（草稿与已投审校票已保留，方案 H）")
-                record = stages.chapter_microcycle(self, num, guidance=guidance, ideas=ideas)
+                # 0.21.0 S1/A15：上游内容安全审计 400 降级跳过本章（标需人工），不杀整轮
+                try:
+                    record = stages.chapter_microcycle(self, num, guidance=guidance, ideas=ideas)
+                except llm_client.LLMError as _se:
+                    if not getattr(_se, "security_audit", False):
+                        raise
+                    self._budget_finish()
+                    self.log("warn", f"第 {num} 章 触发上游内容安全审计拦截，已标记需人工并跳过本轮：{_se}")
+                    st.mark_chapter_need_human(self.proj, st.load_state(self.proj), num)
+                    try:
+                        lv.report_anomaly("security_audit_skipped", "warn", ch=num,
+                                          msg=f"第 {num} 章安全审计拦截跳过：{str(_se)[:160]}")
+                    except Exception:  # noqa: BLE001
+                        logger.debug("安全审计告警落账失败（忽略）")
+                    num += 1
+                    continue
                 stages.write_gen_config(self, num)   # 先落快照再发信号：闸门/信号链异常不该丢可追溯性
                 self._budget_finish()   # D1：本章预算窗口收口（时长轴末次裁决）
                 self.sig_chapter_done.emit(record)
-                done_nums.add(num)
+                if not record.get("runaway_repeat"):
+                    done_nums.add(num)
 
                 state = st.load_state(self.proj)
                 state["stage"] = st.STAGE_PROSE
                 state["current_chapter"] = num
                 st.append_history(self.proj, state, record)
                 self.sig_queue.emit()
+                # 0.21.0 P1：复读失控隔离章未写 正文/ 与记账产物，豁免 G4 看门狗防误报 bookkeeping_missing
+                if record.get("runaway_repeat"):
+                    self.log("warn", f"第 {num} 章已隔离至 废弃/，跳过 G4 看门狗检查")
+                    num += 1
+                    continue
                 # C35 G4 相位看门狗：正文已落库 ⇒ 记账产物必须存在（T3 记账停摆
                 # 30 章零告警的翻案）——缺失 error 落账，连续 2 章 auto_pause
                 self._watch_phase_products(num)
+                # 0.20.5：优雅停止点——本章记账已全部落盘，才允许按轮限章退出
+                if self._stop_after_chapter:
+                    self.log("ok", f"第 {num} 章已完整收尾（正文/追踪/摘要/清算），"
+                                   "按「本章写完后停止」优雅停止")
+                    break
                 # 决策门 G9：本章定稿完成 → 确认进下一章 / 带想法 / 回退重写本章
                 self.checkpoint()
                 g9_idea = self.gate("G9", f"第 {num} 章已定稿（{record.get('words', 0)} 字" +
@@ -761,6 +862,14 @@ class Orchestrator(QThread):
         finally:
             llm_client.remove_call_observer(self._on_llm_call)
             self._budget_active = False
+
+    def __del__(self):
+        """0.21.0 S2/A13 安全兜底：只置停止标志唤醒阻塞点，不在析构期阻塞 wait(1500) 防死锁/C++ 已销毁。"""
+        try:
+            if not getattr(self, "_stop", True):
+                self.stop()
+        except (RuntimeError, AttributeError):
+            pass
 
     def _dump_failure(self, error: BaseException):
         """失败现场落盘：阶段/章号/最后 prompt/日志尾部"""

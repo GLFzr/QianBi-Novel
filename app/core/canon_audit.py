@@ -34,13 +34,18 @@ AUDIT_INSTRUCTIONS = """找出正文中的世界观问题，每条独立说明�
    或违反【核心设定约束条款】的行为（如金手指越过限制/消耗/触发条款）；
    或章内自相矛盾（同一物象/事实在章内前后两处描述不一致——逐处对表自查）；
    或**数值对账**：金额/斤两/数量/次数在章内前后或与邻章不一致（逐个数字对表）。
-   定级纪律：判「硬伤」前必须确认所引邻章/底册原文**真实存在且未被断章**（不得拼接引文）；
+   定级纪律：判「硬伤」前必须确认所引邻章/底册原文**真实存在且未被断章**（不得拼接引文、不得张冠李戴更换人名）；
    无法确证的只记软伤。数字/次数类矛盾若正文内有解释性语句则降软伤。
+   **排除条款（严禁误报为硬伤）**：
+   - 静态复述工具/规则定义（如「窗口关着，不碰打印机」「今天只做登记，不完整使用」）≠ 触发或越界；
+   - 写明「扣费/消耗额」（如「扣下半刻名寿」）≠ 泄露总余额；
+   - 「进入倒计时」≠ 已经闭合；
+   - 修辞性动词隐喻（如「刀咬住尾巴」）不带情感/对话/自主意志 ≠ 人格化；
+   - 细纲自身前后措辞冲突时，正文依其中一处表述不算硬伤（标软伤并提示修细纲）。
    - quote：正文原句（≤40 字）；why：针对该句的具体说明 ≤40 字（每条都不同，禁止复读正文）；
    - canon_ref：底册条目名或约束条款名（给不出写「底册无此条」）；severity：硬伤/软伤。
-2. adoptions：正文新出现、与底册不冲突、值得收编进世界书的自创专名。
-   - name/cat/desc（desc ≤50 字）。
-   **收录下限**：本章全部新出场人物、新物证/关键道具、新地点/机构必须逐条收录，不许遗漏。
+2. adoptions：正文新出现、与底册不冲突且**未出现在 violations 中**、值得收编进世界书的自创专名。
+   - name/cat/desc（desc ≤50 字）。已收录于设定/世界书/主要角色表的老条目严禁重复列出。
 3. ledger_updates：本章为全书连续性台账新增/变更的事实——
    人物（出场者及其本章末状态）、物件（新物证/关键道具及其位置与状态）、
    制度（本章援引或新立的规矩）、时间（本章故事内日期/时段；若正文出现「三日后」「初五」等历法表述，必须原样写进时间字段）。
@@ -81,7 +86,7 @@ AUDIT_PROMPT = ("{project_header}\n"
                 "{constraints_block}\n"
                 "\n"
                 "【授权自创清单】（核心设定明文授权的自创专名——下列条目为合法设定，\n"
-                "不得记为违反；正文新出场的人物/机构/地点在 adoptions 中必须收录，不许遗漏）\n"
+                "不得记为违反；正文首次出场且影响主线的新条目按收编规则精简登记，勿重复旧条）\n"
                 "{authorized}\n"
                 "\n"
                 "【全书连续性台账】（跨章事实基准：本章与之冲突即 violations；同时按本章事实更新台账）\n"
@@ -139,7 +144,7 @@ def _phase_flags(cfg: dict, proj: str, phase: str = "canon_audit",
     同语义；canon_audit 本模块不 import stages（避免环），内置表只含本相位所需子集）
     builtin 传入时用它作默认档——终审判要的是 high，不是预扫那档 low。"""
     merged = dict(builtin) if builtin else {
-        "thinking": "enabled", "reasoning_effort": "low", "max_tokens": 8192}
+        "thinking": "disabled", "max_tokens": 8192}
     try:
         from .. import presets as genre_presets
         from . import state as st
@@ -645,6 +650,26 @@ def audit_chapter(proj: str, num: int, prose: str, cfg: dict, router=None,
             v["repeat_of_chapter"] = prev
             if v["in_ledger"] is False:
                 v["note"] = "未闭环：该自创已被后续章节固化引用（先回填设定层或修改正文）"
+        # 0.21.0：精确引文校验——未命中正文原句的硬伤降为软伤并留痕（拦审计员幻觉换名）
+        if v.get("severity") == "硬伤" and quote and not _verify_quote_in_prose(quote, prose):
+            v["severity"] = "软伤"
+            v["quote_verified"] = False
+            v["note"] = ((v.get("note") or "") + "；引文未在正文精确命中，已降级").lstrip("；")
+        elif quote:
+            v["quote_verified"] = _verify_quote_in_prose(quote, prose)
+
+    # 0.21.0：过滤 adoptions（防洗白+防重复虚胖），写入待收编候选队列（人工裁决）
+    _known_parts = [
+        names,
+        " ".join(authorized),
+        project.read_file(os.path.join(proj, "设定", "题材定位.md")),
+        project.read_file(os.path.join(proj, project.WORLDBOOK_PATH)),
+    ]
+    raw_adoptions = data.get("adoptions") or []
+    filtered_adoptions, dropped_adoptions = _filter_adoptions(
+        proj, raw_adoptions, violations, "\n".join(_known_parts))
+    if not failed and filtered_adoptions:
+        _save_adoption_candidates(proj, num, filtered_adoptions)
 
     pattern_hits = [{"rule": r.get("rule", ""), "findings": f}
                     for r in _must_rules_with_patterns(proj)
@@ -689,7 +714,8 @@ def audit_chapter(proj: str, num: int, prose: str, cfg: dict, router=None,
               "beat_check": beat_check,
               "calendar_drift": drift,
               "violations": violations,
-              "adoptions": data.get("adoptions") or [],
+              "adoptions": filtered_adoptions,
+              "adoptions_dropped": dropped_adoptions,
               "pattern_hits": pattern_hits,
               "cross_issues": data.get("cross_issues") or [],
               "ledger_updates": ledger_updates,
@@ -746,6 +772,86 @@ def _pattern_check(prose: str, rule: dict) -> dict:
     return {}
 
 
+def _norm_probe(text: str) -> str:
+    return re.sub(r"[\s，。！？；：、“”\"'‘’「」『』（）()《》—…·,.;:!?]+", "", text or "")
+
+
+def _verify_quote_in_prose(quote: str, prose: str) -> bool:
+    """0.21.0：引文验真（严格连续子串，堵死 12+6 首尾拼接绕过与换名幻觉）。"""
+    nq = _norm_probe(quote)
+    if len(nq) < 4:
+        return True
+    np = _norm_probe(prose)
+    return nq in np
+
+
+def _filter_adoptions(proj: str, adoptions: list, violations: list,
+                      known_text: str = "") -> tuple:
+    """0.21.0：堵死 adoptions 洗白通道与无去重虚胖（B2 实测 14.40/章）。
+
+    返回 (kept_candidates, dropped_count)。规则：
+    1) 丢弃名称过短(<2)、含竖线/截断省略号残句的脏条目；
+    2) 丢弃与本章 violations 引文/说明重叠的条目（绝不「先违后收编」）；
+    3) 丢弃已存在于设定/世界书/授权清单/拆解清单的归一化同名条目（防重复 65 次）。
+    """
+    viol_blob = _norm_probe(" ".join(
+        f"{v.get('quote', '')} {v.get('canon_ref', '')} {v.get('why', '')}"
+        for v in (violations or []) if isinstance(v, dict)))
+    # 0.21.0：对已知库只做完整词边界/独立行/顿号列表项归一化匹配，
+    # 既能命中「主要角色：阿槐、顾砚」，又避免「旧铁门后看见了」误杀「铁门」
+    known_tokens = {
+        _norm_probe(tok) for tok in re.split(r"[\n|,，、；;：:（）()\[\]【】]+", known_text or "")
+        if len(_norm_probe(tok)) >= 2
+    }
+    seen, kept, dropped = set(), [], 0
+    for item in (adoptions or []):
+        if not isinstance(item, dict):
+            dropped += 1
+            continue
+        name = str(item.get("name") or "").strip()
+        desc = str(item.get("desc") or "").strip()
+        key = _norm_probe(name)
+        if len(key) < 2 or len(name) > 24 or "｜" in name or "|" in name \
+                or desc.endswith("…") or desc.endswith("...") or name.endswith("…"):
+            dropped += 1
+            continue
+        if key in seen or (key in known_tokens):
+            dropped += 1
+            continue
+        if viol_blob and len(key) >= 3 and key in viol_blob:
+            dropped += 1
+            continue
+        seen.add(key)
+        kept.append({"name": name, "cat": str(item.get("cat") or "未分类").strip()[:16],
+                     "desc": desc[:80]})
+    return kept, dropped
+
+
+def _save_adoption_candidates(proj: str, num: int, candidates: list) -> None:
+    """0.21.0：合规自创候选落人工审批队列 追踪/待收编候选.json，绝不直写世界书。"""
+    if not candidates:
+        return
+    path = os.path.join(proj, "追踪", "待收编候选.json")
+    try:
+        data = {"version": 1, "items": []}
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                old = json.load(f)
+                if isinstance(old, dict) and isinstance(old.get("items"), list):
+                    data = old
+        existing = {_norm_probe(x.get("name", "")) for x in data["items"] if isinstance(x, dict)}
+        for c in candidates:
+            k = _norm_probe(c["name"])
+            if k and k not in existing:
+                data["items"].append({**c, "first_ch": int(num), "status": "pending"})
+                existing.add(k)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except OSError as e:
+        logger.warning("待收编候选落盘失败：%s", e)
+
+
 def _prev_seen_violations(proj: str, num: int) -> dict:
     """跨章台账：此前各章清算已记录的 violation quote → 章号。
     同一 quote 再次出现 = 自创被后续章节固化引用，审计中升级为「未闭环」。"""
@@ -769,3 +875,58 @@ def _prev_seen_violations(proj: str, num: int) -> dict:
         except Exception:  # noqa: BLE001
             continue
     return seen
+
+
+def canon_ref_resolvable(ref: str, canon_blob: str) -> bool:
+    """0.21.0 G3：检查设定清算 canon_ref 是否能在底册/世界书/细纲中解析到锚点。"""
+    r = str(ref or "").strip()
+    if not r or r in ("底册无此条", "章内自相矛盾", "上一章结尾", "全局红线", "反复述红线"):
+        return True
+    if any(k in r for k in ("细纲", "冻结表", "台账", "核心设定", "金手指", "纪律")):
+        return True
+    nr = _norm_probe(r)
+    if len(nr) < 2:
+        return True
+    return nr[:min(len(nr), 6)] in _norm_probe(canon_blob)
+
+
+def save_review_findings_all(proj: str, num: int, findings: list,
+                             verdict: str = "", source: str = "review") -> None:
+    """0.21.0 G3 单一权威写出：同步写 pipeline_debug/review_findings.json 与 .md，
+    消除 B5 类 JSON/MD/history 三源状态撕裂。"""
+    dbg = os.path.join(proj, "pipeline_debug")
+    os.makedirs(dbg, exist_ok=True)
+    jpath = os.path.join(dbg, "review_findings.json")
+    try:
+        data = {"version": 1, "chapters": {}}
+        if os.path.isfile(jpath):
+            with open(jpath, encoding="utf-8") as f:
+                old = json.load(f)
+                if isinstance(old, dict) and isinstance(old.get("chapters"), dict):
+                    data = old
+        data["chapters"][str(int(num))] = {
+            "num": int(num),
+            "verdict": str(verdict or ""),
+            "source": str(source or "review"),
+            "blocking_count": len(findings or []),
+            "findings": [str(x) for x in (findings or [])],
+        }
+        with open(jpath, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except OSError as e:
+        logger.warning("review_findings.json 写出失败：%s", e)
+    try:
+        mpath = os.path.join(dbg, "review_findings.md")
+        lines = ["# 审校发现汇总（单一权威同步）", ""]
+        for k in sorted(data.get("chapters", {}), key=lambda x: int(x) if x.isdigit() else 0):
+            rec = data["chapters"][k]
+            if not rec.get("findings"):
+                continue
+            lines.append(f"## 第 {rec['num']} 章 审校发现（verdict={rec.get('verdict') or '?'} · {rec.get('source', '')}）")
+            for item in rec["findings"]:
+                lines.append(f"- {item}")
+            lines.append("")
+        with open(mpath, "w", encoding="utf-8", newline="\n") as f:
+            f.write("\n".join(lines))
+    except OSError as e:
+        logger.warning("review_findings.md 写出失败：%s", e)

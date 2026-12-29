@@ -315,7 +315,7 @@ reuse in your next book.
 
 ### The prompt-assembly baseline (against silently dropped fields)
 
-`tests/probe_prompt_baseline.py` records the sha256 of 45 assembly-point prompts against a
+`tests/probe_prompt_baseline.py` records the sha256 of 57 assembly-point prompts against a
 fixed fixture book. Any change to assembly requires an explicit `--update-baseline`, otherwise red.
 
 `wiring_check()` complements it with **positive assertions**: a preset field that has a value
@@ -395,7 +395,7 @@ fingerprint, never plaintext. Crash dumps, logs and the telemetry sink are all r
 ```bash
 # Offline unit tests (no API key, ~25 seconds)
 .venv/Scripts/python -m pytest tests/unit -q --tb=no -p no:cacheprovider
-# → 1834 tests collected (2026-09-30, --collect-only snapshot; scripts/check_docs.py
+# → 1866 tests collected (2026-12-29, --collect-only snapshot; scripts/check_docs.py
 #   re-runs the count and goes red when this number rots)
 
 # Offline probes: real Bridge + headless QML, covering gates/locks/backflow/relay/import/export
@@ -410,7 +410,7 @@ fingerprint, never plaintext. Crash dumps, logs and the telemetry sink are all r
 
 | Probe | Covers |
 |---|---|
-| `probe_prompt_baseline.py` | 45 assembly-point prompt digests + positive wiring assertions for preset fields |
+| `probe_prompt_baseline.py` | 57 assembly-point prompt digests + positive wiring assertions for preset fields |
 | `probe_qml_compile.py` | Compiles all 41 QML components (a wrong property silently prevents the whole tree from loading) |
 | `probe_agent_relay.py` | Co-writing relay orchestration: each agent sees only the previous stage's output, Supervisor context cap, lock trigger point |
 | `probe_word_block.py` | Word-count gate, lock interception, force-lock trail, stale queue |
@@ -469,7 +469,7 @@ scripts/
   build_release.py      one-shot release pipeline (quality gates → version info → packaging →
                           smoke test → digest diff)
 tests/
-  unit/                 1834 offline tests (collect-only snapshot)
+  unit/                 1866 offline tests (collect-only snapshot)
   probe_*.py            50 headless chain probes
   evals/                prompt assembly baseline + review gold set
 docs/                   design & planning docs, privacy notice

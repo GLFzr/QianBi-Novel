@@ -162,7 +162,9 @@ def _cfg(**writing):
             # 0.20.4：本文件锁同会话字节；记账脱离会话（默认开）是另一条路径，显式关闭
             "bookkeeping_off_session": False,
             # Q4-e 章首 best-of-3 会先额外生成候选并改变首轮请求：字节锁用例关掉它
-            "opening_bestof": 0}
+            "opening_bestof": 0,
+            # 0.21.0：字节锁测 legacy 全量追踪路径，显式关闭默认的增量补丁模式
+            "tracking_delta": False}
     base.update(writing)
     return {"writing": base, "gates": {"review_enabled": False}}
 

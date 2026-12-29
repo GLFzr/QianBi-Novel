@@ -8,8 +8,10 @@
 import re
 
 FORBIDDEN_OPENERS = ["天气", "阳光", "细雨", "夜幕", "清晨", "夕阳", "天空飘", "雨点敲"]
-HOOK_WORDS = ["突然", "却发现", "竟是", "危机", "倒计时", "血", "死", "秘密", "真相",
-              "失踪", "陷阱", "追", "杀", "警报", "颤抖", "不许动", "滚出去", "谁"]
+# 0.21.0：元泄漏标记（本案/主线第X日、系统状态方括号）——章首命中直接重罚，避免把元数据带入正文
+META_LEAK_MARKERS = ("本案第", "主线第", "[摘要级", "【摘要级", "头部时间戳")
+# 0.21.0：收敛煽情词权重（旧版血/死/突然/竟是易诱发盲写爆点幻觉与穿模）
+HOOK_WORDS = ["却发现", "失踪", "陷阱", "警报", "秘密", "真相", "不许动", "滚出去", "谁"]
 
 
 def _sents(text: str) -> list:
@@ -31,9 +33,13 @@ def score(text: str, prev_tail: str = "") -> float:
     head = t[:100]
     s = 0.0
     hits = sum(1 for w in HOOK_WORDS if w in head)
-    s += min(4.5, hits * 1.5)                      # (a) 冲突前置
-    first_para = t.split("\n")[0] if "\n" in t else t[:120]
+    s += min(3.0, hits * 1.0)                      # (a) 冲突前置（0.21.0 收敛权重防煽情幻觉）
+    first_para = t.split("\n")[0]
     s -= 1.5 * sum(1 for w in FORBIDDEN_OPENERS if w in first_para)   # (b) 禁忌开场
+    if any(m in t[:200] for m in META_LEAK_MARKERS):
+        s -= 3.5                                                      # (b2) 元数据泄漏重罚
+    if len(first_para) > 220:
+        s -= 2.0                                                      # (b3) 反对 300+ 字梗概墙
     lens = [len(x) for x in _sents(t[:400])]
     if lens:
         mean = sum(lens) / len(lens)

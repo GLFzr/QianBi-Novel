@@ -481,26 +481,42 @@ class SupervisorWorker(QThread):
             self.error.emit(str(e))
 
 
-def parse_supervisor_report(text: str) -> tuple:
-    """解析主 Agent 报告 → (needs_fix, directive)（派活契约，纯函数）
+def _extract_conclusion_value(text: str) -> str:
+    """提取 `- 结论：` 或 `===CONCLUSION===` 对应的结论值（兼容同行与下一非空行）。"""
+    lines = (text or "").splitlines()
+    for i, line in enumerate(lines):
+        s = line.strip()
+        m = re.match(r"^(?:[-*]?\s*结论[：:]|===CONCLUSION===)\s*(.*)$", s)
+        if m:
+            val = m.group(1).strip()
+            if val:
+                return val
+            for nxt in lines[i + 1:]:
+                t = nxt.strip()
+                if t:
+                    return "" if t.startswith(("===", "#")) else t
+            return ""
+    return ""
 
-    - 结论行「- 结论：需调整（…）」→ needs_fix=True；「通过」或找不到结论行 → False
-      （找不到视为解析失败：自动链停在原地，不猜）
-    - 【改写指令】取该行冒号后内容 + 后续非列表续行；「通过」报告按约定不含此条
-    """
-    needs_fix = False
+
+def _verdict_needs_fix(verdict: str) -> bool:
+    """严格语义：不通过/需调整优先判定为 True；「无需调整」先归一化避免误伤。"""
+    v = (verdict or "").strip().replace("无需调整", "").replace("不需要调整", "")
+    if not v:
+        return True
+    if any(bad in v for bad in ("不通过", "未通过", "需调整", "需要调整", "退回", "拒绝")):
+        return True
+    return not ("通过" in v and "部分" not in v and "基本" not in v)
+
+
+def parse_supervisor_report(text: str) -> tuple:
+    """解析主 Agent 报告 → (needs_fix, directive)（派活契约，纯函数）"""
+    val = _extract_conclusion_value(text)
+    needs_fix = _verdict_needs_fix(val) if val else False
     directive = ""
     lines = (text or "").splitlines()
     for i, line in enumerate(lines):
         s = line.strip()
-        m = re.match(r"^[-*]?\s*结论[：:]\s*(.+)$", s)
-        if m:
-            # V2 审计（低危）：「部分通过/基本通过」是未收口（仍有待修项），
-            # 只有干净「通过」才算过——否则 F3 结论门会置 supervised 直锁
-            verdict = m.group(1)
-            needs_fix = not ("通过" in verdict and "需调整" not in verdict
-                             and "部分" not in verdict and "基本" not in verdict)
-            continue
         m = re.match(r"^[-*]?\s*【改写指令】[：:]?\s*(.*)$", s)
         if m:
             parts = [m.group(1).strip()]
@@ -514,14 +530,8 @@ def parse_supervisor_report(text: str) -> tuple:
 
 
 def supervisor_report_has_conclusion(text: str) -> bool:
-    """报告里有没有可识别的「结论：」行（F3 结论门的解析成败判定）
-
-    parse_supervisor_report 找不到结论行返回 (False, "")，与「通过」同形；
-    调用方要设结论门就必须先用本函数判定解析是否成功（不改 parse 签名，
-    其 (False,"") 兜底被 test_barrier_removal 钉死）。
-    """
-    return any(re.match(r"^[-*]?\s*结论[：:]", ln.strip())
-               for ln in (text or "").splitlines())
+    """报告里有没有可识别且非空的结论值（兼容 `- 结论：` / `===CONCLUSION===` 及换行写法）"""
+    return bool(_extract_conclusion_value(text))
 
 
 # ---------- M3：章细纲滚动生成（确定单元后，helper 槽，≈200 字/章）----------

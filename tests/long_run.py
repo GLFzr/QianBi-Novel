@@ -176,7 +176,8 @@ def main():
             done_this_round = n - chapters_before
             mark(f"[check] 本轮已完成 {done_this_round} 章，累计 {n} 章 {total_words()} 字")
             if total_words() >= TOTAL_WORDS_TARGET or done_this_round >= max_chapters:
-                orch.stop()
+                # 0.20.5：优雅停止——等本章追踪/摘要/清算收尾后再停（旧 stop() 会掐断轮末章记账）
+                orch.request_stop_after_chapter()
                 mark(f"[run] 达到停止条件（{total_words()} 字 / 本轮 {done_this_round} 章），请求停止…")
     app.processEvents()
 

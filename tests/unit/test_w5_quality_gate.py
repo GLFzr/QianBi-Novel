@@ -31,7 +31,8 @@ def test_w1_flags_in_default_config():
     assert w.get("rewrite_budget", 6) == 6
     assert w.get("enrich_para", True) is True
     assert w.get("deslop_cards", True) is True
-    assert w.get("opening_bestof", 3) == 3
+    # 0.21.0：B1-B5 869 章实测盲写章首贡献 96.9% 剧透首段与 8/8 真硬伤，默认关闭（0=关）
+    assert w.get("opening_bestof") == 0
     assert w.get("directive_intercept", True) is True
 
 

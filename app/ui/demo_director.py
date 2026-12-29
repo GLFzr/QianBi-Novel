@@ -96,10 +96,12 @@ class DemoDirector(QObject):
         self.bridge.toast.emit("info", "演示已跳过——随时可在书架空态再看一次")
 
     def _cleanup_stream(self):
-        """中途退出：把编辑器从流式展示态拉回磁盘态，别让 isStreaming 卡死"""
+        """中途退出：把编辑器从流式展示态拉回磁盘态，并释放 _cw_busy 防止按钮永久灰化"""
         b = self.bridge
         b._streaming = False
         b._stream_stage_label = ""
+        if hasattr(b, "_set_cw_busy"):
+            b._set_cw_busy(False)
         b.streamingChanged.emit()
         b.streamStageChanged.emit()
         if b.proj:
@@ -127,12 +129,12 @@ class DemoDirector(QObject):
             self._advance()
 
     def on_cw_mode_changed(self):
-        # 注意重入：_enter_cw_stage 里会再发 cwModeChanged——先推进步骤
-        # （step 不再匹配 cw 钩子）再布置舞台，环就断了
+        # _enter_cw_stage 不发 cwModeChanged（见该方法注释），先布置舞台再推进，
+        # 确保 cw_fill 启动时 cwStageKey 与 cwViewStage 已同步为 cw_core
         if self.active and _STEP_DONE_HOOKS.get(self.step.get("id")) == "cw" \
                 and self.bridge.runMode() == "cw":
-            self._advance()
             self._enter_cw_stage()
+            self._advance()
 
     # ============ 共写演示分支（bridge.submitCwMessage / confirmCwStage 调） ============
 
@@ -152,6 +154,7 @@ class DemoDirector(QObject):
         b = self.bridge
         from ..core import co_dialogue
         stage = b._get_cw_stage_key()
+        state = b._cw.load()
         # N-10：mode 不再忽略——演示转写与真机同构（讨论/撰写模式落在消息元数据里）
         co_dialogue.transcript_append(state, stage, "user", text, mode=mode)
         b._cw_save_state(state)
@@ -179,8 +182,11 @@ class DemoDirector(QObject):
         return True
 
     def cw_confirm(self) -> bool:
-        """演示中拦截「✓ 确定」：真实推进共写阶段状态机，不调 LLM"""
+        """演示中拦截「✓ 确定」：校验步骤守卫后推进共写阶段状态机，不调 LLM"""
         if not self.active:
+            return False
+        s = self.step
+        if _STEP_DONE_HOOKS.get(s.get("id")) != "cw_confirm":
             return False
         b = self.bridge
         from ..core import co_dialogue
@@ -193,7 +199,9 @@ class DemoDirector(QObject):
         order = st.CW_STAGE_ORDER
         i = order.index(stage) if stage in order else 0
         if i + 1 < len(order):
-            state.setdefault("cw", {})["stage"] = order[i + 1]
+            next_stage = order[i + 1]
+            state.setdefault("cw", {})["stage"] = next_stage
+            b._cw_view = next_stage
         b._cw_save_state(state)
         b._cw_sync_messages()
         b.cwStageChanged.emit()
@@ -231,6 +239,11 @@ class DemoDirector(QObject):
                 self._auto_timer.start(500)
             # 手动：等 QML hook / 对应信号推进（见 _STEP_DONE_HOOKS）
         elif mode == "user_click_cw":
+            if b.runMode() == "cw":
+                # 当前已是共写档：点已选中的「共写」不会发 cwModeChanged（Issue #4），直接布置舞台并推进
+                self._enter_cw_stage()
+                self._advance()
+                return
             if self.auto_mode:
                 self._auto_timer.start(500)
         elif mode == "fill_seq":
@@ -266,7 +279,11 @@ class DemoDirector(QObject):
             return
         target = s.get("target") or ""
         if s.get("mode") == "user_click_cw" or target == "modeChip":
-            self.bridge.setRunMode("cw")
+            if self.bridge.runMode() == "cw":
+                self._enter_cw_stage()
+                self._advance()
+            else:
+                self.bridge.setRunMode("cw")
             return
         if target.startswith("nav_"):
             self._emit_action({"action": "nav", "arg": target[4:]})
@@ -449,6 +466,8 @@ class DemoDirector(QObject):
     def _enter_cw_stage(self):
         """切到共写后，把共写阶段推进到「核心设定」（演示讨论的舞台）
 
+        同时同步 b._cw_view——否则 cwViewStage 仍停在 cw_project，
+        CwDialogueDock.viewIsCurrent 为 False，输入框与发送按钮全灰（Issue #4）。
         这里绝不能再发 cwModeChanged——它与 on_cw_mode_changed 互为回路，
         再发就是无限递归（真机炸过一次，faulthandler 里全是这一帧）。
         """
@@ -457,11 +476,19 @@ class DemoDirector(QObject):
             return
         state = st.load_state(b.proj)
         cw = st.ensure_cw(state)
+        changed = False
         if cw.get("stage") == st.STAGE_CW_PROJECT:
             cw["stage"] = st.STAGE_CW_CORE
             st.save_state(b.proj, state)
+            changed = True
+        target_stage = cw.get("stage") or st.STAGE_CW_CORE
+        view_changed = getattr(b, "_cw_view", "") != target_stage
+        if view_changed:
+            b._cw_view = target_stage
+        if changed or view_changed:
             b._cw_sync_messages()
             b.cwStageChanged.emit()
+        if changed:
             b.toast.emit("ok", "共写阶段：核心设定（演示）")
 
     def _set_demo_done(self):

@@ -25,7 +25,10 @@ def persist(proj: str, entry: dict) -> bool:
     lst = state.get("anomalies")
     if not isinstance(lst, list):
         lst = state["anomalies"] = []
-    if any(a.get("rule") == entry["rule"] and a.get("ch") == entry["ch"]
+    _dk = entry.get("dedup_key")
+    if any((_dk and a.get("dedup_key") == _dk)
+           or (not _dk and not a.get("dedup_key")
+               and a.get("rule") == entry["rule"] and a.get("ch") == entry["ch"])
            for a in lst if isinstance(a, dict)):
         return False
     lst.append(entry)

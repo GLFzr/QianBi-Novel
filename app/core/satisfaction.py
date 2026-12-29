@@ -32,6 +32,9 @@ from math import log2
 
 # 节拍字段行（细纲内的唯一事实源；解析与检查共用本正则）
 _BEAT_LINE_RE = re.compile(r"^-\s*本章爽点节拍[：:]\s*(.+)$", re.M)
+# 0.21.0：账本兜底正则——仅在细纲未提供「- 本章爽点节拍：」时才回退读取「- 爽点：」，
+# 既复活真实长测 100% 空壳的爽点账本，又不破坏 satisfaction_engine 字节隔离契约。
+_LEDGER_PAYOFF_FALLBACK_RE = re.compile(r"^-\s*爽点[：:]\s*(.+)$", re.M)
 
 # 显式空档标记（与 l0_checks.payoff_findings 的「无显性爽点」同纪律：不评不判）
 _NO_BEAT_MARKERS = ("无节拍", "无爽点节拍", "本章无")
@@ -69,6 +72,20 @@ def beat_of_outline(outline: str) -> str:
     return m.group(1).strip() if m else ""
 
 
+def ledger_beat_of_outline(outline: str) -> str:
+    """账本侧节拍原文：优先「- 本章爽点节拍：」（存在即以它为准，含显式空档）；
+    仅在该行完全缺失时，才兜底读取真实细纲产出的「- 爽点：」行。"""
+    m = _BEAT_LINE_RE.search(outline or "")
+    if m:
+        return m.group(1).strip()
+    m2 = _LEDGER_PAYOFF_FALLBACK_RE.search(outline or "")
+    if m2:
+        val = m2.group(1).strip()
+        if val not in _NO_VALUE_MARKERS and not val.startswith(("无显性爽点", "无爽点", "无明显爽点", "本章无")):
+            return val
+    return ""
+
+
 def beat_declared(beat: str) -> bool:
     """该章是否声明了真实节拍（False = 无行 / 显式空档——两者都不评不判）。"""
     beat = (beat or "").strip()
@@ -103,12 +120,12 @@ def prose_beat_block(outline: str) -> str:
 # 节拍类型受控表（关键词分类，元组顺序即优先级；细纲显式「- 节拍类型：」行优先——
 # 该行由共写细纲字段提供，流水线细纲无行时按节拍行关键词确定性归类）。
 _LEDGER_TYPES = (
-    ("打脸", ("打脸", "反击", "羞辱", "嘲讽", "对峙", "下不来台")),
-    ("复仇", ("复仇", "报仇", "清算", "血债", "雪耻")),
-    ("揭露", ("揭露", "揭穿", "拆穿", "真相大白", "亮明身份", "身份曝光")),
-    ("收获", ("收获", "灵石", "宝物", "奖励", "报酬", "进账", "赏金", "丹药", "功法")),
-    ("突破", ("突破", "晋阶", "进阶", "晋升", "升级", "破境", "领悟")),
-    ("地位", ("扬名", "认可", "册封", "声望", "地位", "震惊全场", "刮目相看")),
+    ("打脸", ("打脸", "反击", "羞辱", "嘲讽", "对峙", "下不来台", "逼", "反手", "压住", "掀翻")),
+    ("复仇", ("复仇", "报仇", "清算", "血债", "雪耻", "追责")),
+    ("揭露", ("揭露", "揭穿", "拆穿", "真相大白", "亮明身份", "身份曝光", "抓出", "查实", "落账", "入册", "证据", "证伪")),
+    ("收获", ("收获", "灵石", "宝物", "奖励", "报酬", "进账", "赏金", "丹药", "功法", "拿到", "夺回", "入手")),
+    ("突破", ("突破", "晋阶", "进阶", "晋升", "升级", "破境", "领悟", "解锁", "跃迁")),
+    ("地位", ("扬名", "认可", "册封", "声望", "地位", "震惊全场", "刮目相看", "定住", "坐实", "立威")),
 )
 
 _LEDGER_TYPE_LINE_RE = re.compile(r"^-\s*节拍类型[：:]\s*(.+)$", re.M)
@@ -183,7 +200,7 @@ def outline_type(outline: str) -> str:
     if m:
         v = m.group(1).strip()
         return "" if v in _NO_VALUE_MARKERS or v.startswith("无") else v[:12]
-    beat = beat_of_outline(outline)
+    beat = ledger_beat_of_outline(outline)
     return classify_type(beat) if beat_declared(beat) else ""
 
 
@@ -200,7 +217,7 @@ def ledger_row(num: int, outline: str, cfg: dict = None) -> dict | None:
     """
     if not ledger_enabled(cfg):
         return None
-    return {"num": int(num), "beats_declared": declared_segments(beat_of_outline(outline)),
+    return {"num": int(num), "beats_declared": declared_segments(ledger_beat_of_outline(outline)),
             "beats_delivered": None, "类型": outline_type(outline),
             "强度": outline_intensity(outline)}
 
@@ -236,20 +253,19 @@ def rhythm_findings(rows, cur_num: int, outline: str = "") -> list:
         history = sorted((r for r in (rows or []) if isinstance(r, dict) and r.get("num")
                           and int(r["num"]) < cur_num),
                          key=lambda r: int(r["num"]))
-        cur_beat = beat_of_outline(outline)
+        cur_beat = ledger_beat_of_outline(outline)
         cur_type = outline_type(outline) if beat_declared(cur_beat) else ""
         findings = []
 
-        # ① 连排：历史有型章序列 + 本章 → 只追「含本章」的尾部同型连跑（已裁决过的
-        # 历史连排不重复追责；空档章视同换型断链，账本号不连续按行序连续计）
+        # ① 连排：豁免未分类的「其他」（0.21.0 真实语料 870 份细纲防假连排误报）
         seq = [(int(r["num"]), str(r.get("类型") or "")) for r in history]
         if cur_type:
             seq.append((cur_num, cur_type))
         run = []
         for n, t in seq:
-            if t and run and run[-1][1] == t:
+            if t and t != "其他" and run and run[-1][1] == t:
                 run.append((n, t))
-            elif t:
+            elif t and t != "其他":
                 run = [(n, t)]
             else:
                 run = []
@@ -275,9 +291,9 @@ def rhythm_findings(rows, cur_num: int, outline: str = "") -> list:
                 "quote": "",
             })
 
-        # ③ 类型轮换：全书分布熵过低（样本 ≥6 章才评，证据不足不判）
-        types = [str(r.get("类型") or "") for r in history if r.get("类型")]
-        if cur_type:
+        # ③ 类型轮换：全书分布熵过低（样本 ≥6 章才评；忽略「其他」兜底占位）
+        types = [str(r.get("类型") or "") for r in history if r.get("类型") and r.get("类型") != "其他"]
+        if cur_type and cur_type != "其他":
             types.append(cur_type)
         if len(types) >= 6:
             dist = Counter(types)

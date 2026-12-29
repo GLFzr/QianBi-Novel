@@ -179,15 +179,16 @@ BUILTIN_PHASE_PARAMS = {
     # 会让整条降档配置空转（请求体既无 thinking 也无 effort，outline 照跑默认高思考）。
     # 补 thinking:enabled 才能让 low 档真正下发；不支持该参数的网关由 _downgrade 剥除兜底。
     "outline":         {"thinking": "enabled", "reasoning_effort": "low"},
-    "tracking":        {"thinking": "disabled", "max_tokens": 8192},
+    # 0.21.0：tracking 抬升至 16384，配合防截断守卫杜绝 B3 类五文件腰斩覆写
+    "tracking":        {"thinking": "disabled", "max_tokens": 16384},
     "chapter_summary": {"thinking": "disabled", "max_tokens": 2048},
     "global_summary":  {"thinking": "disabled", "max_tokens": 2048},
     "deslop":          {"thinking": "disabled", "max_tokens": 16384},
     "enrich":          {"thinking": "disabled", "max_tokens": 16384},
-    # 清算预扫档（v0.19 级联）：flash+low 全文预扫，干净采信、有硬伤才升 pro 复核
-    # flagged 项（E5a 实测：low 检出引文真实性 88%，单次过；pro 单价 ×3 只花在刀刃上）
-    "canon_audit":     {"thinking": "enabled", "reasoning_effort": "low",
-                        "max_tokens": 8192},
+    # 0.21.0：清算预扫改默认关思考（B1-B5 实测 hy4-flash-free 在 enabled+8192 下
+    # 几乎每章被思考吃光触发 finish_reason=length 空重试，累计 455 次 / 白耗 ~48s/章；
+    # 预设显式声明 thinking:enabled 可覆盖回思考模式）。
+    "canon_audit":     {"thinking": "disabled", "max_tokens": 8192},
     # 审校=六维对照检查表任务（埋雷实测 disabled 召回 4/4 vs high 3/4、引文全真、
     # 假阳性 0；单票 5.2k→0.6k tok、82s→5.4s）。跨章对账由清算（pro 严格档）把守。
     # 需要更强审校时预设显式覆盖：{"review": {"thinking": "enabled", "reasoning_effort": "high"}}
@@ -1269,9 +1270,14 @@ def stage_core_setting(ctx) -> str:
                      phase=PHASE_CORE_SETTING)
     if not result:
         raise StageError("核心设定生成失败：模型返回为空")
+    # 0.21.0 P2：核心设定 L0 契约检验（缺项告警并打标 DEGRADED，绝不静默放行）
+    from . import contracts as _contracts
+    _c_chk = _contracts.validate_core_setting(result)
+    if not _c_chk["ok"]:
+        ctx.log("warn", f"核心设定契约 DEGRADED：缺项 {'；'.join(_c_chk['missing'])}")
     path = os.path.join(ctx.proj, "设定", "题材定位.md")
     project.write_file(path, result)
-    ctx.log("ok", "核心设定已生成 → 设定/题材定位.md")
+    ctx.log("ok", f"核心设定已生成 → 设定/题材定位.md（契约={_c_chk['status']}）")
     return result
 
 
@@ -1308,8 +1314,13 @@ def stage_volume_outline(ctx, total_words_wan: int = 0) -> str:
                      phase=PHASE_VOLUME_OUTLINE)
     if not result:
         raise StageError("全书大纲生成失败：模型返回为空")
+    # 0.21.0 P2：全书大纲 L0 契约检验（数学对账 ±5% + 卷契约字段）
+    from . import contracts as _contracts
+    _o_chk = _contracts.validate_volume_outline(result, total_words_wan, chapter_words)
+    if not _o_chk["ok"]:
+        ctx.log("warn", f"全书大纲契约 DEGRADED：{'；'.join(_o_chk['missing'])}")
     project.write_file(os.path.join(ctx.proj, "大纲", "大纲.md"), result)
-    ctx.log("ok", f"全书大纲已生成（按 {total_words_wan} 万字规划）")
+    ctx.log("ok", f"全书大纲已生成（按 {total_words_wan} 万字规划，契约={_o_chk['status']}）")
     return result
 
 
@@ -1430,8 +1441,8 @@ def stage_chapter_outlines(ctx, start: int, end: int) -> list:
                     _rec(ctx.proj, "foreshadow_overdue", ch=int(saved[0][0]),
                          count=len(_fs),
                          names="、".join(str(_f.get("quote") or "")[:20] for _f in _fs[:5]))
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as _re:  # noqa: BLE001
+                    ctx.log("warn", f"第 {num} 章 记录 runaway_repeat 事件失败：{_re}")
         except Exception as _e:  # noqa: BLE001
             ctx.log("warn", f"伏笔到期 L0 校验失败（fail-open，不阻断）：{_e}")
     return saved
@@ -1484,37 +1495,71 @@ def _beat_budget_block(outline: str, chapter_words: int) -> str:
             f"每拍约 {per} 字均衡展开——禁止前松后凑，禁止末拍堆对话凑字。")
 
 
+def _pick_opening_beat(outline: str) -> str:
+    """0.21.0：从细纲挑真实开篇首拍，绝不误抓「- 头部时间戳：本案第X日」。"""
+    lines = [ln.strip() for ln in (outline or "").splitlines() if ln.strip().startswith("-")]
+    for key in ("章首钩子", "起因", "推进节点", "核心事件"):
+        for ln in lines:
+            if key in ln[:10]:
+                val = ln.split("：", 1)[-1].split(":", 1)[-1].strip()
+                if val and not val.startswith(("无", "（无")):
+                    return val[:200]
+    skip = ("头部时间戳", "字数目标", "阶段位置", "章节定位", "预算合计", "时间锚点")
+    for ln in lines:
+        if not any(k in ln[:10] for k in skip):
+            return ln[:200]
+    return ""
+
+
+def _opening_identity_brief(proj: str, outline: str) -> str:
+    """0.21.0：给可选章首择优补齐主角身份与冻结边界（防性别反转/空间穿模）。"""
+    parts = []
+    core = project.read_file(os.path.join(proj, "设定", "题材定位.md")) if proj else ""
+    m = re.search(r"##\s*主角设定(.*?)(?=\n##\s|\Z)", core, re.S)
+    if m:
+        parts.append("主角设定：" + "；".join(
+            ln.strip().lstrip("-* ").strip() for ln in m.group(1).splitlines()[:4] if ln.strip()))
+    mf = re.search(r"-\s*(?:核心硬事实冻结表|法证级细节冻结表|本章禁区|本章禁止提前释放)[：:]?(.*?)(?=\n####|\n-\s*[^\s|]+?[：:]|\Z)",
+                   outline or "", re.S)
+    if mf:
+        parts.append("本章冻结/禁区：" + mf.group(1).strip()[:240])
+    return "\n".join(parts)[:450]
+
+
 def _opening_bestof_block(ctx, proj, num, outline, n_open):
-    """Q4-e（0.20.4）：章首 best-of-N 择优——前 300-500 字独立生成（短上下文避开
-    长程污染），本地评分择优（砍掉 bad beginning 分布左尾），胜者作已定稿章首前缀。
-    n_open<2 / 全部候选为空 / 任何异常 → 空串（直入正文相位，fail-open）。"""
+    """Q4-e（0.20.4；0.21.0 修复后默认关闭，手动开 n_open>=2 时走安全模板）：
+    - 修正 _first_beat：优先取章首钩子/起因/核心事件，不再误抓「头部时间戳」；
+    - 注入主角身份与冻结边界，杜绝 13 章男主变「她」与首段空间穿模；
+    - 目标 60-160 字自然开篇（禁止 300-500 字剧透大段与「本案/主线第X日」元词）；
+    - 去掉「必须原样不得改写」硬锁，允许正文衔接微调。"""
     if n_open < 2:
         return ""
     try:
         _ptail = (memory.prev_chapter_pack(proj, num)[0] or "")[-300:]
-        _first_beat = next((ln.strip() for ln in (outline or "").splitlines()
-                            if ln.strip().startswith("-")), "")
+        _first_beat = _pick_opening_beat(outline)
+        _id_brief = _opening_identity_brief(proj, outline)
         _oc = []
         for _i in range(n_open):
             _rewrite_tick(ctx)
-            _oprompt = ("你是网文写手。只写本章正文开头的第 1 段（300-500 字），"
-                        "直接输出正文段落本身——不要标题、不要解释、不要加引号。\n"
-                        "要求：第一句就把读者按住（冲突/异常/悬念前置）；禁止天气"
-                        "开场、禁止回顾上一章情节、禁止「不是…而是…」句式。\n"
+            _oprompt = ("你是网文写手。只写本章正文开头的自然起笔（60-160 字，可分 1-2 小段），"
+                        "直接输出正文——不要标题、不要解释、不要剧透本章结果。\n"
+                        "要求：切入具体场景与动作，与上一章物理现场衔接；禁止天气开场、"
+                        "禁止回顾上一章、禁止「本案第X日/主线第X日」元标记、禁止「不是…而是…」。\n"
+                        f"{_id_brief}\n"
                         f"上一章结尾：{_ptail or '（本书第一章）'}\n"
-                        f"本章细纲首拍：{_first_beat or (outline or '')[:200]}")
+                        f"本章开篇线索：{_first_beat or (outline or '')[:160]}")
             _raw = clean_llm_output(_stream(
                 ctx, SLOT_WRITING, _oprompt,
                 label=f"章首候选{_i + 1} 第{num}章", phase="opening"))
             if _raw.strip():
-                _oc.append(_raw.strip()[:600])
+                _oc.append(_raw.strip()[:260])
         if not _oc:
             return ""
         _best = _oc[opening_score.best_of(_oc, _ptail)]
         ctx.log("ok", f"第 {num} 章 章首择优：{len(_oc)} 候选 → 选"
                       f" {opening_score.score(_best, _ptail)} 分")
-        return ("\n【已定稿章首】以下开头必须原样作为本章正文的第一段"
-                "（只能从它续写，不得改写）：\n" + _best + "\n")
+        return ("\n【参考章首】以下开头可作为本章起笔（如与冻结事实或人物性别冲突，以设定与细纲为准微调）：\n"
+                + _best + "\n")
     except PipelineStopped:
         raise
     except Exception as _e:  # noqa: BLE001
@@ -1639,6 +1684,18 @@ def _generate_outline_batch(ctx, todo: list, chapter_words: int,
         memory.read_recent_summaries(ctx.proj, start, n=3)) or "（无更前章节摘要）"
     character_states = project.read_file(project.get_tracking_path(ctx.proj, "角色状态"))[:1500] \
         or "（暂无）"
+    # 0.21.0：宏观防停滞破局检测 + P1 轻量分章卡 + P5 势力/角色出场兑现提醒
+    from . import plot_stall as _plot_stall
+    from . import contracts as _contracts
+    from . import l0_constraints as _l0c
+    _stall = _plot_stall.assess_stall(ctx.proj, start)
+    if _stall.get("stalled"):
+        ctx.log("warn", f"第 {start}-{end} 章细纲前监测到剧情停滞：{'；'.join(_stall['reasons'])}")
+    _extra_outline_blocks = _stall.get("directive_block", "")
+    if not _contracts.has_chapter_nodes_for_range(volume_outline, start, end):
+        _extra_outline_blocks += _contracts.unit_chapter_card_hint(start, end)
+    _extra_outline_blocks += _l0c.render_overdue_entity_directive(ctx.proj, start)
+    _extra_outline_blocks += _hook_rotation_directive(ctx.proj, start)
     prompt = prompts.CHAPTER_OUTLINE_PROMPT.format(
         project_header=project_header(ctx.proj),
         volume_outline=volume_outline,
@@ -1661,7 +1718,7 @@ def _generate_outline_batch(ctx, todo: list, chapter_words: int,
         user_directive=carry_idea or "（无）",
     # B1（writing.satisfaction_engine，缺省关）：爽点引擎开时细纲携带「本章爽点节拍」
     # 三拍字段指令；关时为空串，装配字节与 0.19.x 逐字节一致。
-    ) + _satisfaction_outline_directive(ctx.cfg) + _dyn_directives(ctx, PHASE_OUTLINE)
+    ) + _satisfaction_outline_directive(ctx.cfg) + _extra_outline_blocks + _dyn_directives(ctx, PHASE_OUTLINE)
     ctx.last_prompt = prompt  # 失败现场 dump 用
     try:
         result = _stream(ctx, SLOT_HELPER, prompt, label="细纲",
@@ -2036,23 +2093,37 @@ def _directive_contract_block(directive) -> str:
     return "\n\n" + _to_prompt_block(directive)
 
 
-def _missing_cover_nodes(directive, prose: str) -> list:
-    """A2 大纲覆盖对照（确定性，零 LLM）：must_cover_nodes 逐节点对照正文。
+def _cover_nodes_diagnosis(directive) -> tuple:
+    """0.20.5：把 must_cover_nodes 分成「可机械判定」与「不可机械判定」两堆。
 
-    节点「主体 | 动作/变化 | 对象/结果」按 |｜/／ 切要件，长度≥2 的要件全部
-    在正文出现才算覆盖；切不出要件（无分隔符）退整节点子串匹配。宽容口径：
-    模型复述要件即可，不要求逐字复现整行。返回缺失节点原文清单（保序）。
+    可判定 = 节点按 |｜/／ 能切出 ≥2 个要素（"主体 | 动作 | 结果"），逐要素子串命中。
+    不可判定 = 抽象功能标签（如"遗物现场显见误判"），正文永远不会逐字出现——
+    0.20.4 实测这类节点 100% 未命中，制造了整本书的假拒收（L30/L60 每章一条）。
+    返回 (splittable, unsplittable)。
     """
-    if directive is None:
-        return []
-    text = prose or ""
-    missing = []
+    split, unsplit = [], []
     for node in (getattr(directive, "must_cover_nodes", None) or []):
         s = str(node or "").strip()
         if not s:
             continue
         parts = [p.strip() for p in re.split(r"[|｜/／]", s) if len(p.strip()) >= 2]
-        need = parts or [s]
+        (split if len(parts) >= 2 else unsplit).append((s, parts))
+    return split, unsplit
+
+
+def _missing_cover_nodes(directive, prose: str) -> list:
+    """A2 大纲覆盖对照（确定性，零 LLM）：只判「可机械判定」的节点。
+
+    节点「主体 | 动作/变化 | 对象/结果」按 |｜/／ 切要件，长度≥2 的要件全部
+    在正文出现才算覆盖；**切不出 ≥2 个要件的抽象标签不再参与拒收**（0.20.5），
+    改由调用方以建议形式记录。返回缺失节点原文清单（保序）。
+    """
+    if directive is None:
+        return []
+    text = prose or ""
+    split, _unsplit = _cover_nodes_diagnosis(directive)
+    missing = []
+    for s, need in split:
         if not all(p in text for p in need):
             missing.append(s)
     return missing
@@ -2128,6 +2199,7 @@ class _MicroCycle:
     deslop_extra_text: str = ""
     skip_scan_deslop: bool = False
     word_overflow: bool = False   # C17 G1 字数断路器：True=跳过 scan/deslop/review 直转人工
+    runaway_repeat: bool = False  # 0.21.0 防复读失控熔断：True=隔离至 废弃/ 不污染 正文/
     sat_row: dict = None          # C33 爽点节奏账本：本章行（assemble 立据→finalize 落账）
     directive: object = None      # A1（0.20.3）章纲合同实例（assemble 解析→draft 注入/review 消费）
     directive_missing: list = field(default_factory=list)   # A1 必填缺失 fail 候选清单
@@ -2224,8 +2296,8 @@ class _MicroCycle:
                     k in (self.outline or "") for k in ("CBN", "CEN", "章末问题", "承接")):
                 try:
                     st.mark_chapter_need_human(proj, st.load_state(proj), num)
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as _re:  # noqa: BLE001
+                    ctx.log("warn", f"第 {num} 章 记录 runaway_repeat 事件失败：{_re}")
         else:
             self.directive_gap = []
 
@@ -2257,11 +2329,10 @@ class _MicroCycle:
         chapter_words = self.chapter_words
         ctx.step(num, st.STEP_DRAFT)
         ctx.checkpoint()
-        # Q4-e（0.20.4）：章首 best-of-N 择优（短上下文砍 bad beginning 左尾）；
-        # 先于一切 try 语句独立执行（N-36 扫描面隔离）。
+        # 0.21.0：章首 best-of-N 择优默认关闭（0=关）；手动配 2/3 时走新版安全模板
         _opening_prefix = (_opening_bestof_block(
             ctx, proj, num, outline,
-            int(_w_cfg.get("opening_bestof", 3) or 0))
+            int(_w_cfg.get("opening_bestof", 0) or 0))
             if self.resume_at == "" else "")
         wb_block, rg_block, wb_meta = _worldbook_regex_blocks(ctx, num)
         _record_worldbook(ctx, PHASE_PROSE, wb_meta)
@@ -2299,6 +2370,28 @@ class _MicroCycle:
         _budget_block = _beat_budget_block(outline, chapter_words)
         # Q4-a/Q4-d：承接义务块（上一章钩子应答 + 钩型轮换）
         _carry = _carry_block(proj, num)
+        # 0.21.0：宏观防停滞破局指令 + 角色硬属性锁 + 金手指余额账本（未建账则返回空串，零漂移）
+        _hard_prefix_ext = ""
+        try:
+            from . import l0_constraints as _l0c
+            _hard_prefix_ext = "\n\n".join(
+                b for b in (_l0c.render_hard_attrs_block(proj),
+                            _l0c.render_goldfinger_block(proj)) if b)
+        except Exception as _he:  # noqa: BLE001
+            _hard_prefix_ext = ""
+            ctx.log("warn", f"第 {num} 章 硬属性/金手指块装配失败（不阻断）：{_he}")
+        _stall_forced = False
+        try:
+            from . import plot_stall as _plot_stall
+            _ps = _plot_stall.assess_stall(proj, num)
+            if _ps.get("stalled"):
+                _stall_forced = True
+                _carry = _carry + _ps.get("directive_block", "")
+                ctx.log("warn", f"第 {num} 章 防停滞破局触发：{'；'.join(_ps['reasons'])}")
+        except Exception as _e:  # noqa: BLE001
+            ctx.log("warn", f"第 {num} 章 防停滞检测失败（不阻断）：{_e}")
+        if _hard_prefix_ext:
+            _carry = (_carry + "\n\n" + _hard_prefix_ext) if _carry else _hard_prefix_ext
         # W3（0.20.4）文风纪律块：指纹+全书统计镜像+文风锚（末位纪律——动笔前
         # 最后读入的是正文语态样本）；书未建基准/章数<2 时为空串（fail-open）。
         try:
@@ -2512,6 +2605,25 @@ class _MicroCycle:
             # 直转 need_human + record 带 word_overflow；strict 策略经 resolve_failed
             # → auto_pause。断路即 return：trim 循环与本段尾部的断点保存一并跳过
             # （不把无效稿落成续跑断点）。
+            # 0.21.0：防复读失控熔断（根治 book03 ch040 36K 字/789 段仅 23 唯一段事故）
+            _is_runaway, _uniq_p, _tot_p, _uniq_r = gates.runaway_repeat_check(self.prose)
+            if _is_runaway:
+                ctx.log("error", f"第 {num} 章 防复读失控熔断：段落唯一率 {_uniq_r:.1%}"
+                                 f"（{_uniq_p}/{_tot_p}）< 70%，隔离至 废弃/ 不写入正文")
+                try:
+                    from .volume_session import record_event as _rec
+                    _rec(proj, "runaway_repeat", ch=int(num), uniq=_uniq_p,
+                         total=_tot_p, ratio=_uniq_r)
+                except Exception as _re:  # noqa: BLE001
+                    ctx.log("warn", f"第 {num} 章 记录 runaway_repeat 事件失败：{_re}")
+                try:
+                    st.mark_chapter_need_human(proj, st.load_state(proj), num)
+                except Exception as e:  # noqa: BLE001
+                    ctx.log("warn", f"第 {num} 章 标记转人工失败（{e}）：下一轮会再次拦截本章")
+                gates.resolve_failed(ctx, f"第 {num} 章疑似复读失控（唯一段比例 {_uniq_r:.1%}）", self.gr)
+                self.word_overflow = True
+                self.runaway_repeat = True
+                return
             _breaker_n = _w_cfg.get("word_overflow_breaker", 3)
             try:
                 _breaker_n = float(_breaker_n)
@@ -2527,8 +2639,8 @@ class _MicroCycle:
                     from .volume_session import record_event as _rec
                     _rec(proj, "word_overflow", ch=int(num), actual=int(actual),
                          target=int(chapter_words))
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as _re:  # noqa: BLE001
+                    ctx.log("warn", f"第 {num} 章 记录 runaway_repeat 事件失败：{_re}")
                 try:
                     st.mark_chapter_need_human(proj, st.load_state(proj), num)
                 except Exception as e:  # noqa: BLE001
@@ -2597,6 +2709,16 @@ class _MicroCycle:
                     except Exception:  # noqa: BLE001
                         pass
                     break   # 回退后再压只会重蹈：结束压缩循环，打标交人工/观测
+                # 0.21.0 Q8：下限带过冲保护（防 2382→1660 类轻度过度压缩跌破下限带）
+                _tl_ok, _tl_why = gates.trim_lower_bound_ok(pre_prose, self.prose, chapter_words, tolerance)
+                if not _tl_ok:
+                    self.prose, actual = pre_prose, pre_actual
+                    low_ok, high_ok, _ = gates.check_word_bounds(
+                        self.prose, chapter_words, tolerance)
+                    if _session_usable(session):
+                        session.rollback_to(t_trim)
+                    ctx.log("warn", f"第 {num} 章 {_tl_why}，已回退压缩前稿件")
+                    break
                 if high_ok and low_ok:
                     ctx.log("ok", f"压缩后 {actual} 字，达标")
                 elif not low_ok:
@@ -2765,8 +2887,8 @@ class _MicroCycle:
                 try:
                     from .volume_session import record_event as _rec
                     _rec(proj, "rewrite_retry", ch=int(num), round=rounds, new_must=0)
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as _re:  # noqa: BLE001
+                    ctx.log("warn", f"第 {num} 章 记录 runaway_repeat 事件失败：{_re}")
                 ctx.log("warn", f"第 {num} 章 改写稿长度骤减（{len(pre_round_prose)}→"
                                 f"{len(rewritten)} 字，低于保全下限 {_min_keep}），"
                                 f"拒绝采纳回退本轮（剩余轮次 {max_deslop_rounds - rounds}）")
@@ -2901,6 +3023,7 @@ class _MicroCycle:
                 except Exception as e:  # noqa: BLE001
                     ctx.log("warn", f"第 {num} 章 带保留通过结论落盘失败（{e}）：待修汇总可能缺此章")
                 blocking_review, verdict_review = [], "PASS_WITH_NOTES"
+                gr.review_blocking = []   # 0.20.5：判定口径唯一——降级后档案同步清零
 
             if blocking_review and all(str(b).startswith("[字数]") for b in blocking_review):
                 _demote_word_block()
@@ -2909,13 +3032,19 @@ class _MicroCycle:
             # findings 进 REVIEW_FIX、verdict 记 REJECT、连续拒收受 review_max_rounds
             # 既有上限约束（不另起环）；修复后仍缺 → 走既有「轮尽标 human +
             # resolve_failed」收口。人工审校/断点跳审路径不在此列（人工裁决优先）。
+            # 0.21.0（A2 终判收口）：B5 ch135/136 实测表明带 `|` 的长节点字面 AND
+            # 同样造成高误报及 review_findings.json 与 history/md 状态撕裂；统一降为 advisory，
+            # 仅记录建议不合成硬阻塞票（与 0.20.5 抽象节点处理一致）。
+            _split_nodes, _unsplit_nodes = _cover_nodes_diagnosis(getattr(self, "directive", None))
+            if _unsplit_nodes:
+                ctx.log("info", f"第 {num} 章 大纲覆盖：{len(_unsplit_nodes)} 个抽象节点"
+                                f"不可机械判定，降为建议（例：{_unsplit_nodes[0][0][:30]}）")
             _cov_missing = _missing_cover_nodes(getattr(self, "directive", None), self.prose)
             if _cov_missing:
-                blocking_review = list(blocking_review) + [_coverage_finding(_cov_missing)]
-                verdict_review = "REJECT"
-                gr.review_blocking = blocking_review
-                ctx.log("warn", f"第 {num} 章 大纲覆盖拒收：{len(_cov_missing)} 个必须覆盖节点未命中"
-                                f"（首缺：{_cov_missing[0][:40]}），合成阻塞票进修复环")
+                _cov_note = _coverage_finding(_cov_missing)
+                advisory_review = list(advisory_review) + [_cov_note]
+                ctx.log("info", f"第 {num} 章 大纲覆盖建议：{len(_cov_missing)} 个节点未逐字命中"
+                                f"（首项：{_cov_missing[0][:40]}），仅记建议不阻断")
             review_rounds = 0
             # v2 反馈环触发：verdict == REJECT/REJECT-HARD 且未达轮数熔断（N-06：上限由配置真实生效，地板 1）
             max_review_rounds = _review_round_cap(gates_cfg)
@@ -2982,10 +3111,10 @@ class _MicroCycle:
                 new_blocking, new_advisory, new_verdict = _chapter_review(
                     ctx, num, rewritten, session=session,
                     votes=max(1, int(gates_cfg.get("review_votes_recheck", 1))))
-                # A2：修复稿同口径过覆盖对照（覆盖票与审校票同池计数，「改善」判定一致）
+                # 0.21.0：覆盖节点改为建议口径，修复环不再用字面 AND 合成阻塞票
                 _cov_missing2 = _missing_cover_nodes(getattr(self, "directive", None), rewritten)
                 if _cov_missing2:
-                    new_blocking = list(new_blocking) + [_coverage_finding(_cov_missing2)]
+                    new_advisory = list(new_advisory) + [_coverage_finding(_cov_missing2)]
                 if len(new_blocking) < prev_n:
                     self.prose = rewritten
                     blocking_review, advisory_review, verdict_review = new_blocking, new_advisory, new_verdict
@@ -2998,6 +3127,10 @@ class _MicroCycle:
                     gr.review_blocking = new_blocking
                     break
             gr.review_rounds_used = review_rounds
+            # 0.20.5：唯一真相源——档案里的阻塞数一律以最终 blocking_review 为准。
+            # 0.20.4 实测：字数降级后 blocking_review=[] 而 gr.review_blocking 仍留 1 条，
+            # 导致「PASS(fail=0)」与「review_blocking=1 / needs_fix」并存（L30 ch1）。
+            gr.review_blocking = list(blocking_review)
             if blocking_review:
                 # 3 次不收敛 → 标 human
                 if review_rounds >= max_review_rounds:
@@ -3010,10 +3143,12 @@ class _MicroCycle:
                 else:
                     ctx.log("warn", f"第 {num} 章 审校 {review_rounds} 轮后仍有 {len(blocking_review)} 处阻塞")
                 gates.resolve_failed(ctx, f"第 {num} 章审校未通过（{len(blocking_review)} 处阻塞）", gr)
-                _save_review_findings(proj, num, blocking_review)
+                _save_review_findings(proj, num, blocking_review, verdict=verdict_review)
             elif review_rounds:
+                _save_review_findings(proj, num, [], verdict=verdict_review)
                 ctx.log("ok", f"第 {num} 章 审校通过（复检 {review_rounds} 轮 · verdict={verdict_review}）")
             else:
+                _save_review_findings(proj, num, [], verdict=verdict_review or "PASS")
                 ctx.log("ok", f"第 {num} 章 审校通过（verdict={verdict_review or 'PASS'}）")
         else:
             ctx.log("info", "审校已跳过（未启用或审校槽未绑定连接）")
@@ -3089,6 +3224,56 @@ class _MicroCycle:
         m = re.search(r"^#+\s*第\s*\d+\s*章[：: ]*\s*(.+)", prose, re.M)
         if m:
             title = m.group(1).strip()
+        # 0.21.0：防复读失控稿直接隔离至 废弃/，绝不污染 正文/ 或触发追踪/摘要写回
+        if self.runaway_repeat:
+            _qpath = os.path.join(proj, "废弃", f"第{num:03d}章_复读失控.md")
+            project.write_file(_qpath, prose)
+            ctx.log("warn", f"第 {num} 章 复读失控稿已隔离 → 废弃/第{num:03d}章_复读失控.md")
+            gr.word_actual = project.count_chars(prose)
+            st.clear_chapter_step(proj, num)
+            record = {"num": num, "title": title, **gr.to_record(),
+                      "word_overflow": True, "runaway_repeat": True}
+            return record
+        # 0.21.0 Q4/Q5：自动剥除章内逐字重复长段与提示词泄漏行、拆分超长砖墙段、重名章自动去重
+        prose, _hyg_actions = gates.hygiene_auto_clean(prose)
+        if _hyg_actions:
+            ctx.log("warn", f"第 {num} 章 正文自动清洗 {len(_hyg_actions)} 处：{'；'.join(_hyg_actions[:4])}")
+        prose, _split_n = gates.split_brick_wall_paragraphs(prose)
+        if _split_n:
+            ctx.log("info", f"第 {num} 章 长砖墙切分：新增 {_split_n} 个自然段断点")
+        title, _title_renamed = gates.disambiguate_dup_title(proj, num, title)
+        if _title_renamed:
+            prose = gates.rewrite_heading_title(prose, num, title)
+            ctx.log("warn", f"第 {num} 章 检测到跨章重名，已同步消歧文件名与正文标题为「{title}」")
+        # 0.21.0：独立卫生观测（章内重复长段/提示词泄漏/身体微动作密集/重名章）
+        for _hyg in gates.hygiene_findings(prose, proj=proj, num=num, title=title):
+            ctx.log("warn", f"第 {num} 章 卫生提示[{_hyg.rule}]：{_hyg.message}")
+        for _rnote in gates.check_paragraph_rhythm(prose):
+            ctx.log("info", f"第 {num} 章 节奏提示：{_rnote}")
+        # 0.21.0 G6/Q6/Q8/G7：确定性 L0 禁区/冻结表/硬属性/题材核心词/字数双带/三维顾问
+        try:
+            from . import l0_constraints as _l0c, contracts as _contracts
+            _dir = getattr(self, "directive", None)
+            _fz = getattr(_dir, "forbidden_zones", None) or []
+            _ents = getattr(_dir, "key_entities", None) or []
+            _l0_hits = (_l0c.check_forbidden_zones(_fz, prose)
+                        + _l0c.check_frozen_facts(getattr(self, "outline", ""), prose, _ents)
+                        + _l0c.check_hard_attrs(proj, prose))
+            _genre = project.read_idea_info(proj).get("genre", "")
+            _l0_hits += _l0c.check_genre_core_words(_genre, prose)
+            for _lh in _l0_hits:
+                ctx.log("warn" if _lh["level"] != "fail" else "error",
+                        f"第 {num} 章 L0约束[{_lh['rule']}]：{_lh['message']}")
+            if _ents:
+                _l0c.update_entity_payout(proj, num, prose, _ents)
+            _wdb = gates.check_word_double_band(prose, self.chapter_words)
+            if _wdb["status"] != "ok":
+                ctx.log("info", f"第 {num} 章 字数双带[{_wdb['status']}]：{_wdb['message']}")
+            _qd = _contracts.quality_dimensions_advisory(prose, getattr(self, "outline", ""))
+            for _qn in _qd.get("notes") or []:
+                ctx.log("info", f"第 {num} 章 质量顾问：{_qn}")
+        except Exception as _l0e:  # noqa: BLE001
+            ctx.log("warn", f"第 {num} 章 L0 约束检查失败（不阻断）：{_l0e}")
         chapter_path = project.get_chapter_path(proj, num, title)
         # 保存驱动版本体系：定稿落库归档（重写场景归档旧正文；首版则存 v1=定稿）
         old_text = project.read_file(chapter_path)
@@ -3354,6 +3539,11 @@ class _MicroCycle:
                     prose[:500], hook_carry._prev_hook_text(proj, num - 1)))
         except Exception as _e:  # noqa: BLE001
             ctx.log("warn", f"Q4-c 应答检测未落账（不影响本章定稿）：{_e}")
+        # 0.21.0：补齐 追踪/钩子账本.json 写入方（此前 16/16 本缺失，导致 _carry_block 恒 0B）
+        try:
+            _record_hook_ledger(proj, num, getattr(self, "directive", None), prose)
+        except Exception as _e:  # noqa: BLE001
+            ctx.log("warn", f"第 {num} 章 钩子账本落账失败（不阻断）：{_e}")
         # W3-a（0.20.4）：首章定稿回填文风校准段（幂等，供后续章末位锚）。
         if num == 1:
             try:
@@ -3362,6 +3552,14 @@ class _MicroCycle:
                                   "作后续章末位锚")
             except Exception as _e:  # noqa: BLE001
                 ctx.log("warn", f"文风校准段回填失败（后续章无末位锚）：{_e}")
+        # 0.21.0 T5/V2 修复：本章定稿收敛（无审校阻塞且无失控/超限）→ 自动清除旧「需人工」标记
+        if not gr.review_blocking and not self.word_overflow and not self.runaway_repeat:
+            try:
+                _s_cur = st.load_state(proj)
+                if st.clear_chapter_need_human(proj, _s_cur, num):
+                    ctx.log("ok", f"第 {num} 章 已收敛定稿，自动清除「需人工」标记")
+            except Exception as _ce:  # noqa: BLE001
+                ctx.log("warn", f"第 {num} 章 清除需人工标记失败（不阻断）：{_ce}")
         record = {"num": num, "title": title, **gr.to_record()}
         if self.word_overflow:   # C17 G1：断路章的记录显式携带 word_overflow（台账/告警消费）
             record["word_overflow"] = True
@@ -4226,22 +4424,32 @@ _HARD_ROOTS = ("ROOT_CORE", "ROOT_GLOBAL_SUMMARY", "ROOT_OUTLINE",
 def compute_verdict(summary: dict, items: list, declared: str = "") -> str:
     """审校判决计算（纯函数；单次审校与多轮投票聚合共用）
 
-    优先级：模型显式声明（===VERDICT===/关键词）→ 计数门禁推断；
-    REJECT/REJECT-HARD 再做硬根因升级（设定/大纲/世界书等上游层）。
+    0.21.0 G2 修复：计数门禁权威优先于模型显式声明——模型写 `===VERDICT=== PASS`
+    绝不能覆盖已统计出的 `fail>=1`；模型声明只允许收紧（如 fail=0 时自判 REJECT）
+    或在计数缺席时兜底。REJECT/REJECT-HARD 再做硬根因升级。
     """
-    verdict = (declared or "").strip().upper()
-    if verdict not in ("PASS", "PASS_WITH_NOTES", "REJECT", "REJECT-HARD"):
-        verdict = ""
-    if not verdict:
-        if summary["fail"] == 0 and summary["marginal"] <= 1:
-            verdict = "PASS"
-        elif summary["fail"] >= 2:
-            verdict = "REJECT"
-        else:
-            # fail=1 或 marginal≥2（含 fail=0/marg=2 中间带，从严落改进档）
-            verdict = "PASS_WITH_NOTES"
+    dec = (declared or "").strip().upper()
+    if dec not in ("PASS", "PASS_WITH_NOTES", "REJECT", "REJECT-HARD"):
+        dec = ""
+    fail_n = int((summary or {}).get("fail", 0) or 0)
+    marg_n = int((summary or {}).get("marginal", 0) or 0)
+    unjudged_n = int((summary or {}).get("unjudged", 0) or 0)
+    if fail_n >= 2:
+        verdict = "REJECT"
+    elif fail_n == 1:
+        # 若模型声明更严（REJECT/REJECT-HARD），尊重从严；否则至少 PASS_WITH_NOTES，禁洗白 PASS
+        verdict = dec if dec in ("REJECT", "REJECT-HARD") else "PASS_WITH_NOTES"
+    elif dec in ("REJECT", "REJECT-HARD", "PASS_WITH_NOTES"):
+        verdict = dec
+    elif unjudged_n > 0:
+        # 0.21.0 P0：弃权/无证据 ≠ PASS（宁可落改进档复核，绝不静默通过）
+        verdict = "PASS_WITH_NOTES"
+    elif marg_n >= 2:
+        verdict = "PASS_WITH_NOTES"
+    else:
+        verdict = "PASS"
     if verdict in ("REJECT", "REJECT-HARD"):
-        for it in items:
+        for it in items or ():
             if it.get("level") == "fail" and it.get("root_layer") in _HARD_ROOTS:
                 verdict = "REJECT-HARD"
                 break
@@ -4309,7 +4517,7 @@ def resolve_quote_ref(prose: str, quote_ref: str) -> str:
     return sents[k - 1]
 
 
-_COMPACT_VALID_LEVELS = ("pass", "marginal", "fail")
+_COMPACT_VALID_LEVELS = ("pass", "marginal", "fail", "unjudged")
 _COMPACT_ROOTS_OK = ("ROOT_CORE", "ROOT_GLOBAL_SUMMARY", "ROOT_OUTLINE",
                      "ROOT_OUTLINE_UNIT", "ROOT_WORLDBOOK", "ROOT_REGEX", "ROOT_PROSE")
 
@@ -4366,6 +4574,9 @@ def parse_compact_review_json(raw: str, prose: str) -> dict | None:
         elif level == "marginal":
             advisory.append(text_one)
             summary["marginal"] += 1
+        elif level == "unjudged":
+            advisory.append(f"[UNJUDGED] {text_one}")
+            summary["unjudged"] = summary.get("unjudged", 0) + 1
         else:
             summary["pass"] += 1
     if seen != dim_names:
@@ -4436,6 +4647,9 @@ def parse_final_review_v2(text: str) -> dict:
                 summary["marginal"] += 1
             elif cur_level == "pass":
                 summary["pass"] += 1
+            elif cur_level == "unjudged":
+                summary["unjudged"] = summary.get("unjudged", 0) + 1
+                advisory.append(f"[UNJUDGED] {text_joined}")
         cur_dim = None
         cur_level = None
         cur_text_parts = []
@@ -4460,7 +4674,7 @@ def parse_final_review_v2(text: str) -> dict:
             # rest 形如 "[pass/marginal/fail] + 1 句理由 + 【原文引证："..."】 + → root: ..."
             # 真机缺陷③根因：prompt 规定 [fail] 括号式，旧实现只认裸词 " fail "，括号式全部漏判
             cur_level = ""
-            m_lvl = re.match(r"[\[\(]?\s*(pass|marginal|fail)\b", rest, re.I)
+            m_lvl = re.match(r"[\[\(]?\s*(pass|marginal|fail|unjudged)\s*[\]\)]?", rest, re.I)
             if m_lvl:
                 cur_level = m_lvl.group(1).lower()
                 rest = rest[m_lvl.end():].strip()
@@ -4560,26 +4774,56 @@ def parse_final_review_v2(text: str) -> dict:
     }
 
 
-def _save_review_findings(proj: str, num: int, findings: list):
-    """审校阻塞问题落盘（append），供人工介入时知道要修什么"""
+def _record_hook_ledger(proj: str, num: int, directive, prose: str) -> bool:
+    """0.21.0：写入 追踪/钩子账本.json（幂等按章覆盖），复活 _carry_block 承接义务链。"""
+    import json as _json
+    path = os.path.join(proj, "追踪", "钩子账本.json")
+    hook_type = str(getattr(directive, "hook_type", "") or "").strip() if directive else ""
+    summary = ""
+    if directive:
+        summary = str(getattr(directive, "chapter_end_open_question", "") or "").strip()
+        if not summary:
+            summary = str(getattr(directive, "cen", "") or "").strip()
+    if not summary and prose:
+        paras = [ln.strip() for ln in prose.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        if paras:
+            summary = paras[-1][:120]
+    if not summary:
+        return False
+    rows = []
+    if os.path.exists(path):
+        try:
+            raw = _json.load(open(path, encoding="utf-8"))
+            rows = raw.get("rows", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+        except (OSError, ValueError):
+            rows = []
+    rows = [r for r in rows if not (isinstance(r, dict) and int(r.get("num") or 0) == int(num))]
+    rows.append({"num": int(num), "position": "章尾", "type": hook_type,
+                 "summary": summary[:160]})
+    rows.sort(key=lambda r: int(r.get("num") or 0) if isinstance(r, dict) else 0)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        _json.dump({"version": 1, "rows": rows}, f, ensure_ascii=False, indent=2)
+    return True
+
+
+def _save_review_findings(proj: str, num: int, findings: list,
+                          verdict: str = "", source: str = "review"):
+    """0.21.0 G3：统一经 canon_audit.save_review_findings_all 写 JSON+MD 单一权威源"""
     try:
-        dbg = os.path.join(proj, "pipeline_debug")
-        os.makedirs(dbg, exist_ok=True)
-        path = os.path.join(dbg, "review_findings.md")
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(f"\n## 第 {num} 章 审校发现（待人工处理）\n")
-            for item in findings:
-                f.write(f"- {item}\n")
-    except Exception:
-        pass
+        from .canon_audit import save_review_findings_all
+        save_review_findings_all(proj, num, findings, verdict=verdict, source=source)
+    except Exception as e:  # noqa: BLE001
+        logging.getLogger("qianbi.stages").warning(
+            "第 %s 章 审校发现落盘失败：%s", num, e)
 
 
 TRACKING_DELTA_RECONCILE = 10   # V2：每 10 章一次全量对账（防增量漂移）
 
 
 def _tracking_delta_on(ctx, num: int) -> bool:
-    """V2 增量台账开关：writing.tracking_delta 开且本章不是对账章"""
-    return bool(((ctx.cfg or {}).get("writing", {}) or {}).get("tracking_delta", False))         and num % TRACKING_DELTA_RECONCILE != 0
+    """V2 增量台账开关（0.21.0 T1 默认开启）：writing.tracking_delta 开且非对账章"""
+    return bool(((ctx.cfg or {}).get("writing", {}) or {}).get("tracking_delta", True))         and num % TRACKING_DELTA_RECONCILE != 0
 
 
 def _update_tracking(ctx, num: int, prose: str, session=None) -> dict:
@@ -4662,15 +4906,42 @@ def _update_tracking_full(ctx, num: int, prose: str, session=None) -> dict:
     applied = {}
     for name, content in updates.items():
         path = project.get_tracking_path(proj, name)
-        # C3 幽灵数字校验：角色状态更新中的数字必须能在正文/既有状态中找到出处，
-        # 否则追加校验提示（不阻断，仅暴露矛盾）
+        prev_state = project.read_file(path)
+        # 0.21.0：伏笔单格长度压紧，防止单格膨至 1,592 字挤爆输出上限截断时间线
+        if name == "伏笔":
+            content = memory.clamp_foreshadow_md(content, max_cell=120)
+        # C3 幽灵数字校验：角色状态更新中的数字必须能在正文/既有状态中找到出处
         if name == "角色状态":
-            prev_state = project.read_file(path)
             content = _verify_tracking_numbers(prose, prev_state, content)
+        # 0.21.0：写入前完整性守卫——拒绝腰斩表格/骤降残稿覆盖旧档（根治 B3 静默毁档）
+        _ok, _why = memory.tracking_write_ok(prev_state, content, name)
+        if not _ok:
+            ctx.log("error", f"第 {num} 章 追踪完整性守卫拒写[{name}]：{_why}（保留旧档）")
+            try:
+                from . import ledger_view
+                ledger_view.report_anomaly(
+                    "tracking_truncated", "error", ch=int(num),
+                    dedup_key=f"tracking_truncated:{num}:{name}",
+                    msg=f"第 {num} 章追踪文件[{name}]疑似截断被拒写：{_why}")
+            except Exception as _ae:  # noqa: BLE001
+                ctx.log("warn", f"第 {num} 章 截断告警落账失败：{_ae}")
+            continue
+        if name == "时间线":
+            _tl_warn = memory.detect_timeline_chapter_as_day(content, num)
+            if _tl_warn:
+                ctx.log("warn", f"第 {num} 章 时间线异常提示：{_tl_warn}")
         if name == "上下文":
             project.write_file(path, f"# 写作上下文\n\n{content}\n")
         else:
             project.write_file(path, content)
+        # 0.21.0：伏笔.md 合法写入时同步结构化 追踪/伏笔表.json（不再恒为 30B 空表）
+        if name == "伏笔":
+            try:
+                _parsed_fb = tracking_store.parse_foreshadow_md(content)
+                if _parsed_fb:
+                    tracking_store.apply_foreshadow_upserts(proj, _parsed_fb)
+            except Exception as _fe:  # noqa: BLE001
+                ctx.log("warn", f"第 {num} 章 伏笔表.json 同步失败（不阻断）：{_fe}")
         applied[name] = content
     return applied
 
@@ -4816,27 +5087,54 @@ def _update_tracking_delta(ctx, num: int, prose: str, session=None) -> dict:
         applied.append("伏笔(%d)" % len(fs_changed))
     tl_rows = (patch.get("timeline") or {}).get("rows") or []
     if tl_rows:
-        delta_md = ("| 故事内时间 | 章节 | 事件 |\n|---|---|---|\n" + "\n".join(
-            "| %s | %s | %s |" % (r.get("故事内时间", ""), r.get("章节", "第%d章" % num),
-                                  r.get("事件", "")) for r in tl_rows))
-        existing = project.read_file(project.get_tracking_path(proj, "时间线"))
-        from .memory import merge_table_rows
-        merged, _ch = merge_table_rows(existing, delta_md, key_col=-1)
-        project.write_file(project.get_tracking_path(proj, "时间线"), merged)
-        applied.append("时间线(%d)" % len(tl_rows))
+        existing_tl = project.read_file(project.get_tracking_path(proj, "时间线"))
+        _tl_mono_err = tracking_store.detect_timeline_monotonic_error(existing_tl, tl_rows, num)
+        if _tl_mono_err:
+            ctx.log("warn", f"第 {num} 章 时间线单调校验拦截：{_tl_mono_err}（拒绝异常行写入）")
+        else:
+            delta_md = ("| 故事内时间 | 章节 | 事件 |\n|---|---|---|\n" + "\n".join(
+                "| %s | %s | %s |" % (r.get("故事内时间", ""), r.get("章节", "第%d章" % num),
+                                      r.get("事件", "")) for r in tl_rows))
+            from .memory import merge_table_rows
+            merged, _ch = merge_table_rows(existing_tl, delta_md, key_col=-1)
+            _tl_ok, _tl_why = memory.tracking_write_ok(existing_tl, merged, "时间线")
+            if not _tl_ok:
+                ctx.log("error", f"第 {num} 章 增量时间线守卫拒写：{_tl_why}")
+            else:
+                project.write_file(project.get_tracking_path(proj, "时间线"), merged)
+                applied.append("时间线(%d)" % len(tl_rows))
+    try:
+        _arc = tracking_store.compact_and_archive_foreshadow(proj)
+        if _arc.get("archived_now"):
+            # 0.21.0 P0：归档后同步重渲染 追踪/伏笔.md，杜绝 ch10 全量对账复活已归档条目
+            project.write_file(project.get_tracking_path(proj, "伏笔"),
+                               tracking_store.render_foreshadow_md(proj))
+            applied.append("伏笔归档(%d)" % _arc["archived_now"])
+    except Exception as _ae:  # noqa: BLE001
+        ctx.log("warn", f"第 {num} 章 伏笔归档失败（不阻断）：{_ae}")
     # A10（v16 总案）：上下文增量合并——context_adds/context_updates 只写本章变化，
     # 不再让模型全量复述上下文文件（实测 4.9k out/章的大头）；模型若仍输出旧版
     # context 全文字段则按旧路径全量替换（向后兼容）。
     _ctx_path = project.get_tracking_path(proj, "上下文")
-    _ctx_merged = _merge_context_delta(project.read_file(_ctx_path), patch)
+    _prev_ctx = project.read_file(_ctx_path)
+    _ctx_merged = _merge_context_delta(_prev_ctx, patch)
     if _ctx_merged is not None:
-        project.write_file(_ctx_path, _ctx_merged)
-        applied.append("上下文(增量)")
+        _cok, _cwhy = memory.tracking_write_ok(_prev_ctx, _ctx_merged, "上下文")
+        if _cok:
+            project.write_file(_ctx_path, _ctx_merged)
+            applied.append("上下文(增量)")
+        else:
+            ctx.log("error", f"第 {num} 章 增量上下文守卫拒写：{_cwhy}")
     else:
         ctx_text = str(patch.get("context") or "").strip()
         if ctx_text:
-            project.write_file(_ctx_path, f"# 写作上下文\n\n{ctx_text}\n")
-            applied.append("上下文")
+            _new_ctx = f"# 写作上下文\n\n{ctx_text}\n"
+            _cok, _cwhy = memory.tracking_write_ok(_prev_ctx, _new_ctx, "上下文")
+            if _cok:
+                project.write_file(_ctx_path, _new_ctx)
+                applied.append("上下文")
+            else:
+                ctx.log("error", f"第 {num} 章 增量上下文守卫拒写：{_cwhy}")
 
     # ---- 世界书反哺（JSON 数组适配旧解析器，零新增 LLM）----
     wb = patch.get("worldbook") or {}
@@ -4861,3 +5159,69 @@ def _update_tracking_delta(ctx, num: int, prose: str, session=None) -> dict:
 
     ctx.log("info", f"第 {num} 章 增量台账(JSON补丁)：{', '.join(applied) or '零变更'}")
     return {"applied": applied}
+
+
+# ---------- 0.21.0 钩型轮换指令（Q10）与缺账自愈补跑（T6） ----------
+
+def _hook_rotation_directive(proj: str, start: int) -> str:
+    """读取最近已登记钩型，若连续 2 章相同则注入轮换指令（Q10）"""
+    import json as _json
+    path = os.path.join(proj, "追踪", "钩子账本.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = _json.load(f)
+        rows = data.get("rows") if isinstance(data, dict) else []
+        recent = [str(r.get("type") or r.get("hook_type") or "").strip() for r in (rows or [])
+                  if isinstance(r, dict) and int(r.get("num") or r.get("ch") or 0) < int(start)
+                  and str(r.get("type") or r.get("hook_type") or "").strip()]
+        if len(recent) >= 2 and recent[-1] == recent[-2]:
+            return (f"\n\n【钩型轮换约束】最近两章均使用「{recent[-1]}」钩型，"
+                    f"第 {start} 章起请强制切换为其他钩型（如信息缺口/反差悬念/利益倒挂/关系突变）。")
+    except (OSError, ValueError) as _he:
+        logging.getLogger("qianbi.stages").debug("钩子账本读取失败（忽略轮换约束）：%s", _he)
+    return ""
+
+
+def set_usage_chapter(num: int) -> None:
+    """复用 stages→usage 既有依赖边同步用量章号，避免上层模块新增反向导入。"""
+    from .. import usage as _usage_mod
+    _usage_mod.set_chapter(num)
+
+
+def backfill_chapter_accounting(ctx, num: int) -> bool:
+    """0.21.0 T6：为「正文已在盘、但追踪/摘要记账缺失」的历史章补跑记账（不重写正文）。"""
+    proj = ctx.proj
+    prose = ""
+    title = ""
+    for n, fn, p in project.list_chapters(proj):
+        if n == num:
+            prose = project.read_file(p)
+            title = re.sub(r"\.md$", "", fn or "")
+            title = re.sub(r"^第\s*\d+\s*章[_\s：:·-]*", "", title)
+            break
+    if not prose.strip():
+        return False
+    ok = False
+    set_usage_chapter(num)
+    try:
+        _res = _update_tracking(ctx, num, prose, session=None)
+        if isinstance(_res, dict) and (_res.get("applied") or any(
+                k not in ("applied",) for k in _res)):
+            ok = True
+    except Exception as e:  # noqa: BLE001
+        ctx.log("warn", f"第 {num} 章 补账[追踪]失败：{e}")
+    try:
+        excerpt = (prose[:2000] + "\n…\n" + prose[-800:]) if len(prose) > 3000 else prose[:3000]
+        sp = prompts.CHAPTER_SUMMARY_PROMPT.format(
+            chapter_num=num, title=title or f"第{num}章", prose_excerpt=excerpt,
+            project_header=project_header(proj), chapter_header=_chap_header(ctx, proj, num))
+        _raw_s = clean_llm_output(ctx.router.client(SLOT_HELPER).chat(
+            sp, phase=PHASE_CH_SUMMARY))
+        _lines = _raw_s.splitlines()
+        summ = _lines[0].strip() if _lines else ""
+        if summ:
+            memory.append_chapter_summary(proj, num, title or f"第{num}章", summ)
+            ok = True
+    except Exception as e:  # noqa: BLE001
+        ctx.log("warn", f"第 {num} 章 补账[摘要]失败：{e}")
+    return ok

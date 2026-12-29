@@ -88,10 +88,10 @@ class _TripCollector:
 # ---------- config 出厂键 ----------
 
 def test_config_default_gen_budget():
-    """writing.gen_budget 出厂=AINW 宪法原值（32 次/147456 tok/单次 32768/60 分钟），全部可配"""
+    """writing.gen_budget 出厂默认：0.21.0 按推理模型（思考占比 66–89%）校准为 262144/65536，全部可配"""
     assert cfg_mod.DEFAULT_CONFIG["writing"]["gen_budget"] == dict(GEN_BUDGET_DEFAULTS)
-    assert GEN_BUDGET_DEFAULTS == {"max_calls": 32, "max_total_tokens": 147456,
-                                   "max_single_tokens": 32768, "max_minutes": 60}
+    assert GEN_BUDGET_DEFAULTS == {"max_calls": 32, "max_total_tokens": 262144,
+                                   "max_single_tokens": 65536, "max_minutes": 60}
 
 
 def test_budget_configure_overrides_and_garbage():

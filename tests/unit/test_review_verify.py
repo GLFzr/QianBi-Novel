@@ -9,9 +9,12 @@ def _sum(pass_=0, marginal=0, fail=0):
 
 # ---------- compute_verdict ----------
 
-def test_verdict_declared_wins_when_valid():
-    assert stages.compute_verdict(_sum(fail=2), [], "PASS") == "PASS"
+def test_verdict_count_gates_override_optimistic_declared():
+    """0.21.0 G2：计数门禁权威优先——模型声明 PASS 绝不能洗白 fail>=1。"""
+    assert stages.compute_verdict(_sum(fail=2), [], "PASS") == "REJECT"
+    assert stages.compute_verdict(_sum(fail=1), [], "PASS") == "PASS_WITH_NOTES"
     assert stages.compute_verdict(_sum(), [], "reject") == "REJECT"
+    assert stages.compute_verdict(_sum(fail=1), [], "REJECT") == "REJECT"
 
 
 def test_verdict_invalid_declared_falls_back_to_gates():

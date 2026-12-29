@@ -55,8 +55,14 @@ class ModelRouter:
         return f"{conn.get('name', '')} · {conn.get('model', '')}"
 
     def any_api_key_missing(self) -> bool:
-        """任一已绑定连接的 api_key 为空（本地回环接口除外）"""
-        for slot in SLOT_ORDER:
+        """任一已绑定连接（含 stage_params 直指连接）的 api_key 为空（本地回环接口除外）"""
+        checked = list(SLOT_ORDER)
+        for _ph, _cfg in (self.stage_params or {}).items():
+            if isinstance(_cfg, dict) and _cfg.get("slot"):
+                s = str(_cfg["slot"])
+                if s not in checked:
+                    checked.append(s)
+        for slot in checked:
             conn = slot_connection(self.cfg, slot)
             if not conn:
                 return True
@@ -68,10 +74,13 @@ class ModelRouter:
         return sum(c.total_prompt_tokens + c.total_completion_tokens for c in self._clients.values())
 
     def estimate_cost(self) -> float:
-        """粗估成本（元）：按 DeepSeek 官方价位加权，仅作体感参考"""
+        """粗估成本（元）：免费通道计 0，其余按 DeepSeek 官方价位加权"""
         cost = 0.0
         for client in self._clients.values():
             model = (client.model or "").lower()
+            conn = slot_connection(self.cfg, getattr(client, "slot", "")) or {}
+            if conn.get("is_free") or any(tok in model for tok in ("-free", ":free", "/free", "opencode/free", "free-tier")):
+                continue
             if "flash" in model or "mini" in model:
                 in_rate, out_rate = 1.0, 2.0  # 元/百万 tokens 量级
             else:

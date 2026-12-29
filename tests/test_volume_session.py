@@ -696,7 +696,7 @@ def test_flag_on_system_project_header_only_header_in_opening_turn(tmp_path):
     ch_header1 = chapter_header(proj, 1)     # 同上：跑之前取样
     ph = project_header(proj)
     cfg = {"writing": {"chapter_session": True, "volume_session": True,
-                       "chapter_word_target": 60},
+                       "chapter_word_target": 60, "tracking_delta": False},
            "gates": {"review_enabled": False}}
     client = CycleClient()
     ctx, record = _run_microcycle(proj, cfg, client, 1)
@@ -726,7 +726,7 @@ def test_in_chapter_checkpoints_persist_stack_before_finalize(tmp_path, monkeypa
     from app.core import stages as sg
     proj = _make_proj(tmp_path)
     cfg = {"writing": {"chapter_session": True, "volume_session": True,
-                       "chapter_word_target": 60},
+                       "chapter_word_target": 60, "tracking_delta": False},
            "gates": {"review_enabled": True}}
     client = CycleClient()
     saves = []
@@ -753,7 +753,7 @@ def test_two_chapters_share_volume_stack_and_persist_per_chapter(tmp_path):
     """③：两章连跑——栈单调增长、第 2 章各轮可见第 1 章历史；逐章 append-only 落盘"""
     proj = _make_proj(tmp_path)
     cfg = {"writing": {"chapter_session": True, "volume_session": True,
-                       "chapter_word_target": 60},
+                       "chapter_word_target": 60, "tracking_delta": False},
            "gates": {"review_enabled": False}}
     client = CycleClient()
     ctx, _r1 = _run_microcycle(proj, cfg, client, 1, router=_SplitRouter(client))
@@ -797,7 +797,7 @@ def test_volume_resume_seeds_draft_into_session(tmp_path):
     """断点续跑（卷会话）：卷栈缺本章历史时，盘上草稿经种子并入下一次会话调用"""
     proj = _make_proj(tmp_path)
     cfg = {"writing": {"chapter_session": True, "volume_session": True,
-                       "chapter_word_target": 60},
+                       "chapter_word_target": 60, "tracking_delta": False},
            "gates": {"review_enabled": False}}
     client = CycleClient()
     _run_microcycle(proj, cfg, client, 1, router=_SplitRouter(client))   # 第 1 章完整跑完并落盘
@@ -992,7 +992,7 @@ def test_global_summary_references_history_instead_of_repaste(tmp_path):
     """W-2 ②-c：既有全局摘要已在栈里时改发引用行（t3b 实测 ~2.4k han 字/章纯重贴、95% 重复）"""
     proj = _make_proj(tmp_path)
     cfg = {"writing": {"chapter_session": True, "volume_session": True,
-                       "chapter_word_target": 60},
+                       "chapter_word_target": 60, "tracking_delta": False},
            "gates": {"review_enabled": False}}
     client = CycleClient()
     _ctx, _r = _run_microcycle(proj, cfg, client, 1)

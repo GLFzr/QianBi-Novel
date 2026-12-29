@@ -225,42 +225,31 @@ def test_a1_legacy_outline_keeps_prose_prompt_block_free(tmp_path):
 # ---------------- A2：大纲覆盖拒收（带缺失清单，走既有 REJECT 修复环） ----------------
 
 def test_a2_missing_node_rejects_and_fix_round_adopts_repair(tmp_path):
-    """审校 PASS 但缺覆盖节点 → 合成阻塞票进修复环；修复稿补齐节点后被采纳"""
+    """0.21.0：覆盖节点改为建议口径（不合成硬阻塞票），审校 PASS 直接通过并留建议日志"""
     proj = _mk_proj(tmp_path, _contract_outline)
-    fixed = _draft("黑袍人现身祠堂夺走令牌。")
     client = _CapturingClient({"prose": [_draft()],
-                               "review": [_PASS_REVIEW, _PASS_REVIEW],
-                               "review_fix": [fixed]})
+                               "review": [_PASS_REVIEW]})
     ctx = _WiringCtx(proj, _review_cfg(review_max_rounds=2), client)
     record = stages.chapter_microcycle(ctx, 1)
 
-    rej = [lg for lg in ctx.logs if "大纲覆盖拒收" in lg]
-    assert rej and "1 个必须覆盖节点未命中" in rej[0], "缺失≥1 必须合成拒收票"
-    # 缺失清单进修复 prompt（findings 可消费）
-    fix_prompts = client.prompts.get("review_fix", [])
-    assert fix_prompts and "[大纲覆盖]" in fix_prompts[0] and _COVER_NODE in fix_prompts[0], \
-        "合成票必须带缺失节点原文清单"
-    # 修复稿补齐节点 → 复检同池计数改善 → 采纳
+    adv = [lg for lg in ctx.logs if "大纲覆盖建议" in lg]
+    assert adv and "1 个节点未逐字命中" in adv[0] and "仅记建议不阻断" in adv[0]
+    assert not any("大纲覆盖拒收" in lg for lg in ctx.logs)
+    assert not client.prompts.get("review_fix"), "不应再因字面 AND 失配触发修复环"
     assert record["status"] == "pass" and record["review_blocking"] == 0
-    chapters = pj.list_chapters(proj)
-    assert "黑袍人现身" in pj.read_file(chapters[0][2]), "补齐覆盖节点的修复稿应被采纳"
-    assert any("审校通过（复检 1 轮" in lg for lg in ctx.logs)
 
 
 def test_a2_unrepairable_node_exhausts_existing_round_cap(tmp_path):
-    """修复稿不补节点 → 覆盖票不改善走既有「未改善保留原稿」+ 轮尽待修收口"""
+    """0.21.0：未逐字命中的节点仅作建议，不拖进修复环或误标 needs_fix（防 B5 ch135/136 撕裂）"""
     proj = _mk_proj(tmp_path, _contract_outline)
     client = _CapturingClient({"prose": [_draft()],
-                               "review": [_PASS_REVIEW, _PASS_REVIEW],
-                               "review_fix": [_draft("夜里起了风，祠堂门被吹开。")]})
+                               "review": [_PASS_REVIEW]})
     ctx = _WiringCtx(proj, _review_cfg(review_max_rounds=1), client)
     record = stages.chapter_microcycle(ctx, 1)
 
-    assert any("大纲覆盖拒收" in lg for lg in ctx.logs)
-    assert any("审校修复未改善（1→1 处）" in lg for lg in ctx.logs), \
-        "覆盖票与审校票同池计数：不改善按既有语义保留原稿"
-    assert record["status"] == "needs_fix", "轮尽仍缺节点 = 拒收收口（needs_fix）"
-    assert any("待修" in lg for lg in ctx.logs)
+    assert any("大纲覆盖建议" in lg for lg in ctx.logs)
+    assert not any("大纲覆盖拒收" in lg for lg in ctx.logs)
+    assert record["status"] == "pass" and record["review_blocking"] == 0
 
 
 def test_a2_covered_node_no_rejection(tmp_path):

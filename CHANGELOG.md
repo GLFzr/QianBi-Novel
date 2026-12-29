@@ -1,3 +1,115 @@
+# 0.21.0 — 长程破局版：止血去毒 · 追踪防毁 · 宏观防死锁 · 真实账本（2026-12-29）
+
+> 依据：16 本长测语料（1,136 章 / 233 万字，含 `0.20.5` 五本 869 章 / 177 万字 / 10,300 次调用）全量定量扫描、5 位子代理分层精读与 30 条设定清算硬伤盲裁。合并发布此前未独立发版的 `0.20.5` 修复（F1/F2/F3 与 Issue #4）。
+
+## 止血与去毒（消除 ~49% 硬伤源与 96.9% 剧透首段）
+
+1. **盲写章首择优默认关闭并彻底重写**（`app/config.py` / `app/core/stages.py` / `app/core/opening_score.py`）
+   - 根因：`_opening_bestof_block` 误抓细纲首行（`- 头部时间戳：本案第X日`）、未传主角设定与冻结表、强锁 300–500 字单段且「不得改写」，直接制造了 96.9% 剧透首段、13 章男主变「她」、空间穿模/物证瞬移（30 条抽检中 8/8 真硬伤全在 P1），并浪费 ~25% 耗时。
+   - 改法：`writing.opening_bestof` 默认设为 `0`（与共写档对齐）；手动开启时改取 `章首钩子/起因/核心事件`、注入主角设定与冻结边界、目标改为 60–160 字自然起笔并取消硬锁；`opening_score` 重罚元时间戳泄漏与 >220 字梗概墙，收敛煽情词权重。
+
+2. **修复 `tracking_missing` 跨轮 98.3% 假告警**（`app/core/ledger_view.py`）
+   - 根因：`rebuild()` 更新 `_last_prose_ch` 未回填 `_live_phases`，导致新进程起跑写第 4 章时误报第 3 章无记账（B1–B5 实测 290/295 为假告警）。
+   - 改法：仅对本进程 `observe()` 见过的章查 `_live_phases`；回放的跨轮章改查 `_chapter_phases`，保留断链①-D 跨书隔离语义。
+
+3. **`canon_audit` 默认关思考 + 引文验真 + 堵死 `adoptions` 洗白**（`app/core/canon_audit.py` / `app/core/stages.py` / `app/config.py`）
+   - 30 条盲裁实证：清算硬伤精确率仅 26.7%（误报 33.3%、轻度/冲突 40.0%），**维持 ADVISORY 不盲升 BLOCKING**。
+   - `BUILTIN_PHASE_PARAMS["canon_audit"]` 默认改 `thinking: "disabled"`（根治每章 `finish_reason=length` 截断空重试，五本累计 455 次）。
+   - 清算提示词新增排除条款（规则复述≠触发、扣费额≠余额、倒计时≠闭合、修辞≠人格化、细纲自相矛盾≠硬伤）；新增 `_verify_quote_in_prose()` 自动将错引换名硬伤降为软伤。
+   - `_filter_adoptions()` 拦截与 `violations` 重叠条目、归一化去重已有条目、剔除截断残句，改落 `追踪/待收编候选.json` 人工审批（`gates.canon_auto_adopt` 默认 `False`）；`memory.upsert_worldbook_entries` 同步拦截残句脏条目。
+
+4. **防复读失控熔断 + `must_cover_nodes` 彻底降建议**（`app/core/gates.py` / `app/core/stages.py`）
+   - 新增 `gates.runaway_repeat_check()`（`uniq_para / total_para < 0.70` 且 `total_para >= 10`），命中即隔离至 `废弃/第NNN章_复读失控.md`，绝不污染 `正文/`（根治 `book03 ch040` 36K 字复读事故）。
+   - 含 `|` 的长节点同样不再合成硬阻塞票（消除 `B5 ch135/136` `review_findings.json` 与 `history`/`md` 状态撕裂）。
+
+## 追踪防毁与账本复活
+
+5. **追踪五文件防截断守卫 + `伏笔表.json` 同步**（`app/core/memory.py` / `app/core/stages.py` / `app/prompts/memory.py`）
+   - `tracking` 默认 `max_tokens` 升至 `16384`；`伏笔.md` 单格长度硬限 ≤120 字；写入前经 `tracking_write_ok()` 拦截腰斩表格与骤降残稿（保留旧档并落 `tracking_truncated` 告警），根治 B3 `时间线.md` 被腰斩冻死在 491 字。
+   - 新增 `detect_timeline_chapter_as_day()` 检测「章号当成天数」污染。
+   - `伏笔.md` 合法写入时同步结构化 `追踪/伏笔表.json`（不再恒为 30B 空数组）。
+
+6. **复活 `爽点账本.json` / `钩子账本.json` 并净化 `文风基准.md`**
+   - `satisfaction._BEAT_LINE_RE` 同时兼容 `- 爽点：` 与 `- 本章爽点节拍：`（终结 1,136 章 100% 空壳）。
+   - `_mc_finalize` 新增 `_record_hook_ledger()` 写入 `追踪/钩子账本.json`，复活 `_carry_block` 承接义务链（告别恒 `承接 0B`）。
+   - `style_anchor` 过滤系统方括号元数据与时间戳元话语（防 B3 ch1 类污染）。
+
+## 破除「合规即死锁」与预算校准
+
+7. **新增宏观防停滞破局器 `app/core/plot_stall.py`**
+   - 零 LLM 检测邻章 `adj_4gJ` 连续高重复、公文/核验词密度过高、故事时钟连续停滞、核心势力/角色长期缺席；命中即向下一章细纲/正文注入【防停滞破局指令】。
+   - `extract_volume_counts()` 兼容无编号 `最终卷` 标题。
+
+8. **提示词去公文味 + 命名多样化 + 卫生检查 + 预算校准**
+   - `CORE_SETTING_PROMPT` 提示禁用模具高频名（`沈砚/顾砚/沈砚舟/陆行舟/陆慎言/陆照微/韩槐/韩三/顾青棠`）。
+   - `CHAPTER_OUTLINE_PROMPT` 将「法证级细节冻结表」松绑为「核心硬事实冻结表」（3–5 项硬事实），禁止把 `本案/主线第X日` 与红线原话写入正文，限制同一场景驻留 ≤3 章，建议 40–65 字/段。
+   - 新增 `gates.hygiene_findings()` 观测章内重复长段、提示词/元标记泄漏、身体微动作词密集与跨章重名章标题。
+   - `gen_budget` 默认调整为 `max_total_tokens=262144` / `max_single_tokens=65536`（消除推理模型下 98.2% 章节误熔断）。
+
+## 全量闭环加固（审校反转 · L0 约束 · 增量追踪 · 容错与路由 · 工程门禁）
+
+9. **审校判决权威反转与反橡皮图章**（`app/core/stages.py` / `app/prompts/review.py` / `app/core/canon_audit.py`）
+   - `compute_verdict()` 改为计数门禁权威优先：模型显式 `PASS` 绝不能覆盖 `fail >= 1`；无原文证据标 `UNJUDGED`。
+   - 审校提示词补充剧透首段/元话语与原地复读冻结时钟反例；统一 `review_findings.json` / `.md` 单一权威写出（`save_review_findings_all`），补充 `canon_ref_resolvable()` 校验。
+
+10. **确定性 L0 约束与长程状态账本**（新增 `app/core/l0_constraints.py`）
+    - 补齐 `forbidden_zones`（禁用标点/词句）、`核心硬事实冻结表`（载体冲突/锚点缺失）、同姓专名漂移检查。
+    - 新增结构化角色硬属性锁（性别/左右侧特征/生死）、题材核心词检查、`追踪/金手指账本.json` 余额校验、`追踪/出场兑现表.json` 防蒸发调度与跨书命名去重池。
+
+11. **分环节契约与轻量规划**（新增 `app/core/contracts.py`）
+    - 接入 A2 核心设定 / A3 全书大纲 ±5% 数学对账 / A4 章数规划 / B1 分段预算偏差 L0 契约检验（缺项显式打标 `DEGRADED`）；补充第 2 卷起轻量单元分章卡提示与细纲瘦身指引、标题归一比对、上游修订受影响下游章标脏。
+    - 接入题材分级跨章 3-gram 阈值与 D7节奏 / D9对白 / D10长线期待量化顾问；`supervisor` 提示与解析兼容 `===CONCLUSION===` 机器行。
+
+12. **追踪默认增量化、自动清洗与状态闭合**（`app/config.py` / `app/core/tracking_store.py` / `app/core/gates.py` / `app/core/state.py`）
+    - `writing.tracking_delta` 默认改为 `True`（每 10 章全量对账，失败回退全量），新增时间线单调时钟校验与已回收/已失效伏笔归档。
+    - 定稿前自动执行 `hygiene_auto_clean()`（去重重复长段/剥泄漏行）、`split_brick_wall_paragraphs()`、`disambiguate_dup_title()`、`trim_lower_bound_ok()`（防压缩跌破下限带）与 `check_word_double_band()`。
+    - 新增 `state.clear_chapter_need_human()` 与定稿收敛自动清标、`backfill_chapter_accounting()` 启动前缺账自愈、钩型轮换约束、以及 Discussion #1 底座（按章隔离转写键、`discuss`/`write` 显式执行态、外部 `.md` 变更检测、审校版本戳）。
+
+13. **容错、退出回收、成本与路由修复**（`app/llm/client.py` / `app/slots.py` / `app/core/ledger_view.py` / `app/core/model_policy.py` / `app/core/orchestrator.py`）
+    - `slot_connection()` 兼容直接按 `conn_id` 匹配，修复阶段路由 UI 写侧与读侧 ID 错位（V4）。
+    - 新增 `LLMError.security_audit` 识别上游内容安全审计 400 并降级跳过当前章（不杀整轮）；`Orchestrator.__del__` 增加线程活态回收兜底。
+    - 免费模型（`-free`/`:free`/`is_free`）固定计 0 元并免触发假 `chapter_cost_over`；新增模型预算画像分档与兜底切模 `session_events.jsonl` 留痕；`Orchestrator.run()` 绑定 `dialogue_log` 并幂等自动生成发布物料 `设定/简介与标签.md`（`writing.auto_blurb`）。
+
+14. **工程门禁与探针修复**（`scripts/ci_local.py` / `.github/workflows/tests.yml` / `tests/planted_defects/defects.json` / `tests/probe_worldbook_activation.py`）
+    - 修复埋雷集 `rotation.active_ids` 缺失（D-4，含全部 14 颗雷）；消除 `test_5ch_mock.py` `PytestReturnNotNoneWarning`；修复 `probe_worldbook_activation.py` 保底公式（严格对齐 `app/wb.py` `num=1` 视角与骨架开销）。
+    - 新增 `scripts/ci_local.py` 一键快速门禁（含 UTF-8 与超时，传 `--full` 说明范围）与 `tests/unit/test_version_consistency.py` 版本守卫；CI 增加 `scripts/check_docs.py` 步骤。
+
+> **口径诚实声明**：本版中 `l0_constraints.{upsert_hard_attr, record_goldfinger_event, suggest_diverse_names}`、`contracts.{validate_outline_budget, mark_downstream_stale, repeat_ratio_limit_for_genre, title_matches_outline}`、`model_policy.record_fallback_switch`、`co_writing.{scoped_prose_transcript_key, set_cw_turn_mode, get_cw_turn_mode, external_file_changed}`、`state.stamp_review_version` 与 `canon_audit.canon_ref_resolvable` **已交付并经单测验证，但尚未接入默认主流程写入端/UI**（属后续接线批次）。
+
+---
+
+# 0.20.5 — 轮末收尾 / 审校计数 / 覆盖闸 / 新手演示修复（2026-11-25，含 Issue #4，并入 0.21.0 发布）
+
+> 依据：30 万字 + 60 万字两本实跑的实测证据（`_scratch/review_corpus/长篇观测_问题汇总_20261125.md`），及 GitHub Issue #4 反馈。
+
+## 修
+
+1. **轮末章不再被掐断记账**（F1）
+   - 症状：批量驱动按轮限章时 `orch.stop()` 立即中断，落库后的追踪四文件/章节摘要/全局摘要/设定清算被截断 → **40% 的章（每轮最后一章）没有审计**；管线自己报了 `tracking_missing` 却无人消费。
+   - 改法：`Orchestrator.request_stop_after_chapter()` 优雅停止——只置位，章循环在 `_watch_phase_products(num)` 之后检查并 `break`；`tests/long_run.py` 改用它。
+   - 影响：轮末章 history/摘要/清算齐全；`stop()` 立即中断语义不变（GUI 用）。
+
+2. **审校阻塞数与审校票对齐**（F2）
+   - 症状：同一章日志相邻两行 `审校第 1/1 票：PASS（fail=0）` 与 `审校未通过（1 处阻塞）`；档案 `review_blocking=1` + `needs_fix`，首章即挂 `chapter_need_human`。
+   - 根因：字数阻塞降级时 `blocking_review` 被重新绑定为 `[]`，而 `gr.review_blocking` 仍指向旧列表。
+   - 改法：降级时同步清零；分支结束前统一 `gr.review_blocking = list(blocking_review)`（唯一真相源）。
+
+3. **`must_cover_nodes` 假闸门**（F3）
+   - 症状：`大纲覆盖拒收：4 个必须覆盖节点未命中` —— `must_cover_nodes` 是抽象功能标签（"遗物现场显见误判"），正文不可能逐字出现，**每章 100% 拒收**，制造整本假红。
+   - 改法：`_cover_nodes_diagnosis()` 把节点分成「可机械判定（能切 ≥2 个要件）」与「不可机械判定（抽象标签）」；后者不再参与拒收，只以 info 记一条建议。
+
+4. **新手演示共写切换与发送卡死**（Issue #4）
+   - `cw_switch` 死等：新装出厂默认已是共写档时，点击已选中的「共写」不会触发 `cwModeChanged`（`setRunMode` 在同档早退），演示及 `QIANBI_DEMO_AUTO=1` 均卡死。改法：`_run_step` / `_auto_fire` 在当前已为 `cw` 时直接布置舞台并推进。
+   - 舞台视图失步：`_enter_cw_stage()` 将 `cw.stage` 从 `cw_project` 推进到 `cw_core` 后未同步 `b._cw_view`，导致 `CwDialogueDock.viewIsCurrent` 为 `False`、输入框与发送按钮全灰。改法：`_enter_cw_stage()`（及 `cw_confirm()` 推进阶段时）同步 `b._cw_view`（不发 `cwModeChanged`，避免递归）；`on_cw_mode_changed()` 改为先布置舞台再推进。
+   - `cw_send` / `cw_write_send` 崩溃：`DemoDirector.cw_submit()` 在提交 `d90f1f6` 改透传 `mode` 时误删 `state = b._cw.load()`，必抛 `NameError`（被 `@_guarded` 吞进日志/toast）。改法：恢复 `state = b._cw.load()`。
+
+## 未修（已知，留给下一轮）
+
+- 每章开头 238–457 字「本章剧透块」（扩写引入）。
+- 世界书追加登记 = 违规洗白通道（先写后合法）。
+- 伏笔表覆盖式重写导致缩水。
+- `max_tokens=2048` 起步靠降级链硬撑。
+
 # 更新日志
 
 > 历史说明（2026-09-14 归档）：本项目曾有同源 TUI 版（qianbi-Novel-TUI），双端

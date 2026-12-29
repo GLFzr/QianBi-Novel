@@ -429,6 +429,89 @@ def degeneration_findings(text: str) -> list:
     return out
 
 
+# ============ 0.21.0 长程卫生检查与防复读失控熔断 ============
+_PROMPT_META_LEAK_RE = re.compile(
+    r"本案第\s*\d+\s*日|主线第\s*\d+\s*日|\[摘要级记忆消耗|【摘要级记忆消耗"
+    r"|不回答[，,]不选择[，,]不表达意志")
+_BODY_TIC_WORDS = ("指尖", "指节", "掌心")
+RUNAWAY_MIN_PARAS = 10
+RUNAWAY_UNIQ_RATIO = 0.70
+
+
+def runaway_repeat_check(text: str) -> tuple:
+    """0.21.0 防复读失控熔断（根治 book03 ch040 36K 字/789 段仅 23 唯一段事故）。
+
+    返回 (is_runaway: bool, uniq_count: int, total_count: int, ratio: float)。
+    """
+    paras = [re.sub(r"\s+", "", p) for p in re.split(r"\n\s*\n+", text or "") if p.strip()]
+    paras = [p for p in paras if len(p) >= 8]
+    total = len(paras)
+    if total < RUNAWAY_MIN_PARAS:
+        return False, total, total, 1.0
+    uniq = len(set(paras))
+    ratio = uniq / total
+    return ratio < RUNAWAY_UNIQ_RATIO, uniq, total, round(ratio, 3)
+
+
+def hygiene_findings(text: str, proj: str = None, num: int = 0, title: str = "") -> list:
+    """0.21.0 独立卫生检查（不改变 degeneration_findings 既有六通道契约）：
+
+    1. hygiene-dup-para     章内 ≥20 字整段逐字重复（捕获 B1 ch107 / B2 ch73 / B3 ch30）；
+    2. hygiene-prompt-leak  元时间戳/红线原话/系统方括号泄漏；
+    3. hygiene-body-tic     身体微动作词（指尖/指节/掌心）单章合计 ≥6 次；
+    4. hygiene-dup-title    跨章重复章标题（捕获 B4 5 对重名章）。
+    全部 advisory 级（观测与修补依据，不误停机）。
+    """
+    out = []
+    body = text or ""
+    # 1) 章内重复长段
+    paras = [re.sub(r"\s+", "", p) for p in body.splitlines() if len(p.strip()) >= 20]
+    counts = Counter(paras)
+    dups = [(p, c) for p, c in counts.items() if c >= 2]
+    if dups:
+        sample, cnt = dups[0]
+        out.append(deslop.Finding(
+            rule="hygiene-dup-para", level="advisory",
+            message=f"章内长段重复：共 {len(dups)} 处（示例出现 {cnt} 次：{sample[:28]}…）",
+            text=sample[:40], start=0, end=0,
+            fix_hint="删除重复段落，保留上下文衔接更自然的一处"))
+    # 2) 提示词/元时间戳泄漏
+    leaks = _PROMPT_META_LEAK_RE.findall(body)
+    if leaks:
+        out.append(deslop.Finding(
+            rule="hygiene-prompt-leak", level="advisory",
+            message=f"提示词/元标记泄漏：「{'」「'.join(sorted(set(leaks))[:4])}」",
+            text=leaks[0], start=body.find(leaks[0]),
+            end=body.find(leaks[0]) + len(leaks[0]),
+            fix_hint="改写为故事内自然时间或动作表达，禁止照抄设定红线/系统标记"))
+    # 3) 身体微动作词超限
+    tic_hits = sum(body.count(w) for w in _BODY_TIC_WORDS)
+    if tic_hits >= 6:
+        detail = "/".join(f"{w}{body.count(w)}" for w in _BODY_TIC_WORDS if body.count(w))
+        out.append(deslop.Finding(
+            rule="hygiene-body-tic", level="advisory",
+            message=f"身体微动作词密集：合计 {tic_hits} 次（{detail}）",
+            text="", start=0, end=0,
+            fix_hint="用动作选择、环境交互或对白替代重复的指尖/指节/掌心描写"))
+    # 4) 跨章重复章标题（list_chapters 返回 filename，需剥除「第NNN章_」前缀与 .md 后缀）
+    norm_title = re.sub(r"[\s《》\"'“”‘’]+", "", title or "")
+    if proj and norm_title:
+        for ch_n, ch_fn, _p in project.list_chapters(proj):
+            if ch_n == num:
+                continue
+            ch_t = re.sub(r"\.md$", "", ch_fn or "")
+            ch_t = re.sub(r"^第\s*\d+\s*章[_\s：:·-]*", "", ch_t)
+            if re.sub(r"[\s《》\"'“”‘’]+", "", ch_t) == norm_title:
+                out.append(deslop.Finding(
+                    rule="hygiene-dup-title", level="advisory",
+                    message=f"跨章重复章标题：「{title}」与第 {ch_n} 章重名",
+                    text=title, start=0, end=0,
+                    fix_hint="重命名本章标题以区分章节内容"))
+                break
+    return out
+
+
+
 def strip_meta_preamble(text: str) -> tuple:
     """剥掉章标题之前的模型自述块（断链②，2026-10-14）。返回 (out, stripped)。
 
@@ -503,3 +586,148 @@ def check_word_double_band(text: str, target: int, inner: float = None,
                            outer: float = None) -> dict:
     """C5 判定入口（正文文本版）：count_chars 口径与 word 闸门族一致"""
     return word_double_band(project.count_chars(text or ""), target, inner, outer)
+
+
+# ============ 0.21.0 正文卫生自动清洗、段落节奏与 AI 句法提示（Q4 / Q5 / Q8 / Q9） ============
+
+_AI_PATTERN_NOT_IS_RE = re.compile(r"不是[^。！？；\n]{1,18}[，,]?而是")
+_PARA_WALL_MAX_AVG = 85.0
+_PARA_MIN_COUNT = 18
+
+
+def trim_lower_bound_ok(pre_text: str, post_text: str, target: int,
+                        tolerance: float = 0.1) -> tuple:
+    """Q8 压缩下限保护（防 2382→1660 / 3093→845 过冲跌破下限带）。返回 (ok, reason)。"""
+    pre_n = project.count_chars(pre_text or "")
+    post_n = project.count_chars(post_text or "")
+    low_band = int(max(1, target) * (1.0 - max(0.05, float(tolerance))))
+    if post_n < low_band and pre_n >= low_band:
+        return False, f"压缩后 {post_n} 字跌破下限带 {low_band} 字（压缩前 {pre_n} 字）"
+    return True, ""
+
+
+_INLINE_META_STRIP_RE = re.compile(
+    r"\[摘要级记忆消耗[^\]]*\]|【摘要级记忆消耗[^】]*】|^\s*本案(?:/主线)?第\s*\d+\s*日[，,：:\s]*|^\s*主线第\s*\d+\s*日[，,：:\s]*")
+
+
+def hygiene_auto_clean(prose: str) -> tuple:
+    """Q5 自动清洗：剥除章内逐字重复的长段落（≥18字，保留首处）与元标记。
+
+    0.21.0 真实 918 章回放修复（P0）：严禁整行删除包含元标记的长剧情段！
+    - 独立短元标记行（≤40字且无对白引号）整行剥除；
+    - 长段/含对白段仅做局部正则剔除标记词，100% 保留故事正文与对白。
+    返回 (cleaned_text, actions_list)。
+    """
+    lines = (prose or "").splitlines()
+    seen_long = set()
+    kept = []
+    actions = []
+    for ln in lines:
+        s = ln.strip()
+        if not s:
+            kept.append(ln)
+            continue
+        if s.startswith("#"):
+            kept.append(ln)
+            continue
+        if _PROMPT_META_LEAK_RE.search(s):
+            has_dlg = any(q in s for q in ("“", "”", "「", "」", "『", "』", "\""))
+            if len(s) <= 40 and not has_dlg:
+                actions.append(f"strip_prompt_leak:{s[:16]}")
+                continue
+            stripped = _INLINE_META_STRIP_RE.sub("", ln).strip()
+            if stripped != s and stripped:
+                actions.append(f"strip_meta_tag:{s[:16]}")
+                ln = stripped
+                s = stripped
+            elif not stripped:
+                actions.append(f"strip_prompt_leak:{s[:16]}")
+                continue
+        norm = re.sub(r"\s+", "", s)
+        if len(norm) >= 18 and not (norm.startswith(("“", "「")) and len(norm) < 28):
+            if norm in seen_long:
+                actions.append(f"dedup_para:{norm[:16]}")
+                continue
+            seen_long.add(norm)
+        kept.append(ln)
+    return "\n".join(kept), actions
+
+
+def disambiguate_dup_title(proj: str, num: int, title: str) -> tuple:
+    """Q5 重复章标题自动去重：若与已有其他章重名，追加 ·N 后缀避免撞名。"""
+    t = (title or "").strip()
+    if not t or not proj:
+        return t, False
+    existing = {}
+    for ch, name, _p in project.list_chapters(proj):
+        if ch == num:
+            continue
+        bare = re.sub(r"\.md$", "", str(name or ""))
+        bare = re.sub(r"^第\s*\d+\s*章[_\s：:·-]*", "", bare).strip()
+        if bare:
+            existing[bare] = ch
+    if t not in existing:
+        return t, False
+    idx = 2
+    while f"{t}·{idx}" in existing:
+        idx += 1
+    return f"{t}·{idx}", True
+
+
+def rewrite_heading_title(prose: str, num: int, new_title: str) -> str:
+    """0.21.0 P1 修复：文件名消歧后同步更新正文 H1 `# 第N章 标题`，保证双处一致。"""
+    if not prose or not new_title:
+        return prose
+    pat = re.compile(rf"^(#+\s*第\s*{int(num)}\s*章[：: ]*)(.+)$", re.M)
+    return pat.sub(lambda m: f"{m.group(1)}{new_title}", prose, count=1)
+
+
+def split_brick_wall_paragraphs(prose: str, max_len: int = 160) -> tuple:
+    """Q4 确定性长砖墙切分：仅对 >max_len 的超长叙述段在引号外句号处拆分，保留原空行。"""
+    _OPEN_TO_CLOSE = {"“": "”", "「": "」", "『": "』"}
+    _CLOSES = set(_OPEN_TO_CLOSE.values())
+    out = []
+    splits = 0
+    for ln in (prose or "").splitlines():
+        s = ln.strip()
+        if len(s) <= max_len or s.startswith("#"):
+            out.append(ln)
+            continue
+        parts, buf, stack, ascii_q = [], [], [], False
+        for i, ch in enumerate(s):
+            buf.append(ch)
+            if ch in _OPEN_TO_CLOSE:
+                stack.append(_OPEN_TO_CLOSE[ch])
+            elif ch in _CLOSES and stack and stack[-1] == ch:
+                stack.pop()
+            elif ch == '"':
+                ascii_q = not ascii_q
+            if (not stack) and (not ascii_q) and ch in ("。", "！", "？") \
+                    and len("".join(buf)) >= 55 and i < len(s) - 18:
+                parts.append("".join(buf).strip())
+                buf = []
+        if buf:
+            parts.append("".join(buf).strip())
+        if len(parts) > 1:
+            splits += len(parts) - 1
+            out.append("\n\n".join(parts))
+        else:
+            out.append(ln)
+    if splits:
+        return "\n".join(out), splits
+    return prose, 0
+
+
+def check_paragraph_rhythm(prose: str) -> list:
+    """Q4/Q9 段落节奏与 AI 句癖 advisory 诊断（供记录与定向微调）"""
+    paras = [p.strip() for p in (prose or "").splitlines() if p.strip() and not p.strip().startswith("#")]
+    if not paras:
+        return []
+    notes = []
+    avg_len = sum(len(p) for p in paras) / max(1, len(paras))
+    if len(paras) < _PARA_MIN_COUNT or avg_len > _PARA_WALL_MAX_AVG:
+        notes.append(f"段落过密/过长（{len(paras)}段，均长 {avg_len:.1f}字，建议 40-65字）")
+    not_is = len(_AI_PATTERN_NOT_IS_RE.findall(prose or ""))
+    if not_is >= 2:
+        notes.append(f"检出「不是…而是…」句式 {not_is} 处")
+    return notes

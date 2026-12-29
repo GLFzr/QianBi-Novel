@@ -3,6 +3,7 @@
   "policy_note": "雷集 v2（W0.5 框架 + E3.1 集建设）：每颗雷必须落在 app/prompts/review.py FINAL_REVIEW_PROMPT 六维的明文硬规则上；入集前须双人独立核验（verified_by，初始为空待真人核验）；每 2 轮实验轮换 30%（check_rotation）；干净章对照查假阳性；每票随机化待检项顺序。v1 四雷自 scripts/review_tier_probe.py 迁移，按 v1 报告描述重构。",
   "rotation": {
     "policy": "每2轮实验轮换30%",
+    "active_ids": ["A01", "A02", "B01", "B02", "C01", "C02", "C03", "D01", "D02", "E01", "E02", "F01", "F02", "F03"],
     "history": []
   },
   "defects": [

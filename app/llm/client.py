@@ -25,9 +25,20 @@ logger = logging.getLogger("qianbi.llm")
 
 
 class LLMError(Exception):
-    def __init__(self, message: str, retryable: bool = False):
+    def __init__(self, message: str, retryable: bool = False,
+                 security_audit: bool = False):
         super().__init__(message)
         self.retryable = retryable  # 是否属于可重试错误
+        self.security_audit = security_audit  # 0.21.0 S1/A15：上游内容安全审计拦截
+
+
+def _is_security_audit_fail(status_code: int, body_text: str) -> bool:
+    """识别上游内容安全审计 400（如 [security_audit_fail] 违规内容暂停输出），避免整轮 Abort。"""
+    if status_code not in (400, 422, 451):
+        return False
+    low = (body_text or "").lower()
+    return ("security_audit_fail" in low or "content_filter" in low
+            or "违规内容" in (body_text or "") or "敏感内容" in (body_text or ""))
 
 
 class _SubscriberError(Exception):
@@ -789,7 +800,8 @@ class LLMClient:
                 if resp.status_code != 200:
                     err = LLMError(
                         f"API 返回 {resp.status_code}: {resp.text[:500]}",
-                        retryable=_status_retryable(resp.status_code))
+                        retryable=_status_retryable(resp.status_code),
+                        security_audit=_is_security_audit_fail(resp.status_code, resp.text))
                     if resp.status_code == 429:
                         # C05：429 时记下 Retry-After 头，重试等待按服务端要求来
                         _h = getattr(resp, "headers", None)
@@ -797,6 +809,12 @@ class LLMClient:
                     if err.retryable:
                         last_err = err
                         _dl(f"http_{resp.status_code}", err=str(err), note="retryable")
+                    elif err.security_audit:
+                        # 0.21.0 S1/A15：安全审计拦截不盲目剥参数，保留标记交上层降级/跳过本章
+                        self.last_error = str(err)
+                        self.last_latency = time.monotonic() - t0
+                        _dl(f"http_{resp.status_code}", err=str(err), note="security_audit")
+                        raise err
                     else:
                         # 网关明确点名「不支持某参数」：剥掉它（记入能力备忘录）再发一次；
                         # 认不出可剥参数照原样抛出——降级不许把真错误吞成静默重试。
@@ -1004,15 +1022,24 @@ class LLMClient:
                             # ResponseNotRead，被下面的 except Exception 误判成「流式读取中断」
                             # 从而把 4xx 的真人话错误洗成网络抖动、白烧重试预算。
                             try:
-                                body_text = resp.read().text
+                                _read_fn = getattr(resp, "read", None)
+                                if callable(_read_fn):
+                                    _read_fn()
+                                body_text = resp.text
                             except Exception:  # noqa: BLE001
                                 body_text = ""
                             err = LLMError(
                                 f"API 返回 {resp.status_code}: {body_text[:500]}",
-                                retryable=_status_retryable(resp.status_code))
+                                retryable=_status_retryable(resp.status_code),
+                                security_audit=_is_security_audit_fail(resp.status_code, body_text))
                             last_err = err
                             _dl(f"http_{resp.status_code}", err=body_text[:500],
-                                note="retryable" if err.retryable else "fatal-or-downgrade")
+                                note="security_audit" if err.security_audit else
+                                ("retryable" if err.retryable else "fatal-or-downgrade"))
+                            if err.security_audit:
+                                self.last_error = str(err)
+                                self.last_latency = time.monotonic() - t0
+                                raise err
                             if not err.retryable:
                                 fixed = self._downgrade(payload, body_text)
                                 if fixed is None:

@@ -41,6 +41,7 @@ _chapter_cost = {}      # {ch: 单章累计估算成本（元）}
 # 别的书的高章号算进来——实测另一本书写到 88 章后，本进程章号 <88 的书永远触发
 # 不了 tracking_missing（10-09 深审断链①的另一半）。
 _live_phases = {}       # {ch: set(phase)}
+_live_prose_chs = set()  # 0.21.0：本进程 observe() 实际见过的 prose 章（跨轮重放不进此集合）
 _last_prose_ch = 0      # 本进程最近开写过 prose 的章号（rebuild 不播种，见 observe）
 _flagged = set()        # 本进程已告警过的 (rule, ch)
 _anomalies = []         # 告警内存镜像（尾部 _ANOMALY_KEEP 条）
@@ -71,8 +72,20 @@ def _prices(cfg: dict) -> dict:
     return prices
 
 
-def cost_of(model: str, tin: int, tout: int, cfg: dict = None) -> float:
-    """按费率表估算成本（元）"""
+def cost_of(model: str, tin: int, tout: int, cfg: dict = None,
+            is_free: bool = False) -> float:
+    """按费率表估算成本（元）；免费通道（is_free 或 -free/:free 等）固定计 0 元（A10 修复）"""
+    from . import model_policy as _mp
+    conn_flag = {"is_free": True} if is_free else None
+    if not conn_flag and cfg and model:
+        _ml = str(model).strip().lower()
+        for _c in (cfg.get("connections") or []):
+            if (isinstance(_c, dict) and _c.get("is_free")
+                    and str(_c.get("model") or "").strip().lower() == _ml):
+                conn_flag = _c
+                break
+    if is_free or _mp.is_free_model(model, conn_flag):
+        return 0.0
     model = (model or "").lower()
     prices = _prices(cfg or {})
     for tag, rates in prices.items():
@@ -107,6 +120,7 @@ def reset() -> None:
     global _last_prose_ch
     _chapter_phases.clear()
     _live_phases.clear()
+    _live_prose_chs.clear()
     _chapter_cost.clear()
     _flagged.clear()
     _anomalies.clear()
@@ -155,12 +169,14 @@ def rebuild(rec: dict) -> None:
         return
     with _lock:
         phase = str(rec.get("phase") or "")
-        _chapter_phases.setdefault(ch, set()).add(phase)
-        _chapter_cost[ch] = round(_chapter_cost.get(ch, 0.0) + cost_of(
-            str(rec.get("model") or ""), int(rec.get("in", 0) or 0),
-            int(rec.get("out", 0) or 0)), 6)
+        row_proj = str(rec.get("proj") or "")
+        # 0.21.0 P1：无 proj 或属于本项目的行才写入 _chapter_phases，杜绝跨书同章号假阴性
+        if not row_proj or not _alert_proj or row_proj == _alert_proj:
+            _chapter_phases.setdefault(ch, set()).add(phase)
+            _chapter_cost[ch] = round(_chapter_cost.get(ch, 0.0) + cost_of(
+                str(rec.get("model") or ""), int(rec.get("in", 0) or 0),
+                int(rec.get("out", 0) or 0), is_free=bool(rec.get("is_free"))), 6)
         if phase == "prose":
-            row_proj = str(rec.get("proj") or "")
             # 无 proj 的旧行 / 别的书的行：一律不播种（宁可重启后首章不告警，
             # 也不让跨书章号把本进程的判据缴械）
             if row_proj and row_proj == _alert_proj and ch > _last_prose_ch:
@@ -181,16 +197,23 @@ def observe(rec: dict) -> list:
         if ch <= 0:
             return hits
         with _lock:
+            _row_free = bool(rec.get("is_free"))
             _chapter_phases.setdefault(ch, set()).add(phase)
             _live_phases.setdefault(ch, set()).add(phase)
             _chapter_cost[ch] = round(_chapter_cost.get(ch, 0.0) + cost_of(
-                str(rec.get("model") or ""), tin, tout), 6)
+                str(rec.get("model") or ""), tin, tout, is_free=_row_free), 6)
             if phase == "prose" and ch != _last_prose_ch:
                 prev = _last_prose_ch
                 _last_prose_ch = ch   # 章页翻过：本章成为新的「最近 prose 章」
-                # ③ 记账窗口已随章页翻过：上一章直到此刻都没等到任何记账相位行
-                # （判据只看本进程视角 _live_phases，跨书回放不许替它作保）
-                if prev > 0 and not (_live_phases.get(prev, set()) & ACCOUNTING_PHASES):
+                _live_prose_chs.add(ch)
+                # 0.21.0：修复跨轮重放 98.3% tracking_missing 假告警（B1-B5 实测 290/295 假报）。
+                # 本进程亲历过的上一章仍严格看 _live_phases（保断链①-D 跨书隔离语义）；
+                # 由 rebuild() 从盘上台账回放的上一章（prev 不在 _live_prose_chs），
+                # 改查 _chapter_phases（确无任何记账相位行才告警）。
+                prev_seen = (_live_phases.get(prev, set())
+                             if prev in _live_prose_chs
+                             else _chapter_phases.get(prev, set()))
+                if prev > 0 and not (prev_seen & ACCOUNTING_PHASES):
                     key = ("tracking_missing", prev)
                     if key not in _flagged:
                         _flagged.add(key)
@@ -202,7 +225,10 @@ def observe(rec: dict) -> list:
                             "fields": {"phase_scan": sorted(
                                 _chapter_phases.get(prev, set()))}})
             cost = _chapter_cost[ch]
-            if cost >= _alert_cost_cny and ("chapter_cost_over", ch) not in _flagged:
+            from . import model_policy as _mp
+            _is_free = _mp.is_free_model(str(rec.get("model") or ""),
+                                         {"is_free": bool(rec.get("is_free"))})
+            if (not _is_free) and cost >= _alert_cost_cny and ("chapter_cost_over", ch) not in _flagged:
                 _flagged.add(("chapter_cost_over", ch))
                 hits.append({
                     "rule": "chapter_cost_over", "level": "warn", "ch": ch,
@@ -231,17 +257,16 @@ def observe(rec: dict) -> list:
 
 
 def report_anomaly(rule: str, level: str, ch: int = 0, msg: str = "",
-                   **fields) -> bool:
+                   dedup_key: str = "", **fields) -> bool:
     """异常落账的唯一出口：内存镜像 + state['anomalies'] + session_events 事件。
 
-    返回是否真正新增（同 (rule, ch) 已在 state 里时只返回 False，不重复落）。
-    落账走 persist 钩子（core.anomaly_persist，core→core 合法方向——S6a 拆环：
-    app-top 不再反向持 core 写通道）。任何失败降级 debug 日志——告警是观测件，
-    绝不碰记账与主流水线。
+    返回是否真正新增（同 (rule, ch) 或同 dedup_key 已在 state 里时只返回 False）。
     """
     entry = {"ts": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
              "rule": str(rule), "ch": int(ch or 0), "level": str(level),
              "msg": str(msg or "")}
+    if dedup_key:
+        entry["dedup_key"] = str(dedup_key)
     entry.update({k: v for k, v in fields.items() if v is not None})
     with _lock:
         _anomalies.append(entry)

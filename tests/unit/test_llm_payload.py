@@ -29,14 +29,14 @@ class _Resp:
 
 
 class _ErrResp:
-    """非 200 响应（chat 走 .text；chat_stream 走 .read().text）"""
+    """非 200 响应（chat 走 .text；真实 httpx 流式响应必须先 read() 返回 bytes 再读 .text）"""
 
     def __init__(self, status, text=""):
         self.status_code = status
         self.text = text
 
     def read(self):
-        return self
+        return (self.text or "").encode("utf-8")
 
     def json(self):
         return {}
@@ -80,6 +80,7 @@ class _FakeHttp:
 class _StreamCtx:
     def __init__(self, resp):
         self.resp = resp
+        self._read_done = False
 
     def __enter__(self):
         return self
@@ -91,9 +92,16 @@ class _StreamCtx:
     def status_code(self):
         return self.resp.status_code
 
+    @property
+    def text(self):
+        if not self._read_done:
+            raise RuntimeError("ResponseNotRead: must call read() before accessing .text")
+        return getattr(self.resp, "text", "")
+
     def read(self):
-        # 真实 httpx：流式响应必须 read() 后才有 .text（否则 ResponseNotRead）
-        return types.SimpleNamespace(text=getattr(self.resp, "text", ""))
+        # 真实 httpx：read() 返回 bytes，并在响应对象自身解锁 .text
+        self._read_done = True
+        return getattr(self.resp, "text", "").encode("utf-8")
 
     def iter_lines(self):
         content = (self.resp.json().get("choices") or [{}])[0].get("message", {}).get("content", "")

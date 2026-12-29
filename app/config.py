@@ -83,7 +83,9 @@ DEFAULT_CONFIG = {
               "review_mode": "auto",       # auto=AI 六维审校 | manual=作者人工审校（门里填阻断问题）
               "review_votes": 3,           # 首扫多轮投票数（平票从严，阻塞需 ≥2 票）
               "review_votes_recheck": 1,
-              "review_pass_fast": True},  # 修复环复扫投票数（控成本）
+              "review_pass_fast": True,
+              # 0.21.0：默认关——禁止将未经人工确认的清算自创直写世界书（堵死先写后合法洗白）
+              "canon_auto_adopt": False},  # 修复环复扫投票数（控成本）
     "llm": {"max_retries": 2, "backoff_base": 2.0},
     # WP-27 对话全量落盘（R14：默认开=用户指派；本地 .dialogue/ JSONL，不上网；
     # enabled=False 即整体停写；keep_files=滚动分片上限，总量硬上界见 app/dialogue_log.py）
@@ -117,6 +119,11 @@ DEFAULT_CONFIG = {
                 # docs/0.20.4_质量全量提升计划.md §三 W1。
                 "compaction": True,
                 "compaction_token_threshold": 48000,
+                # 0.21.0 T1：默认启用 JSON 补丁增量台账（每 10 章自动全量对账，失败回退全量），
+                # 彻底终结单发 5 文件全量覆写导致的腰斩截断事故。
+                "tracking_delta": True,
+                # 0.21.0 E3：全自动流程在大纲定稿或完本时幂等自动生成 设定/简介与标签.md。
+                "auto_blurb": True,
                 # B1 爽点引擎（0.20.0 L5-B1，缺省关）：开时细纲携带「本章爽点节拍」
                 # 三拍字段、正文轮注入兑现指令、L0 账本对照加节拍检查；关时所有
                 # 装配字节与 0.19.x 逐字节一致（变量隔离纪律）。
@@ -136,19 +143,18 @@ DEFAULT_CONFIG = {
                 # ×(1+容差)×N → 不进压缩/去味/审校，直转人工（word_overflow）。
                 # 文青书 P90 16k 字 vs 目标 3k 已 >5×，N 必须可配；0/负值=关。
                 "word_overflow_breaker": 3,
+                # 0.21.0：章首 best-of-N 择优默认关闭（0=关，与共写档对齐）。
+                # 0.20.5 五本 869 章实测：盲写章首贡献 96.9% 剧透首段、13 章男主变「她」、
+                # 抽检 8/8 真硬伤全在 P1，且白耗 ~25% 耗时；手动设 2/3 可用新版安全模板开启。
+                "opening_bestof": 0,
                 # D1 预算宪法（0.20.3，源自 AI-Novel-Writer generation-harness 的
                 # 会话级硬顶 GENERATION_ABSOLUTE_BUDGET_LIMITS）：单章生成周期内
                 # LLM 四轴上限，任一超限即熔断（auto_pause + 异常落账
                 # gen_budget_exceeded + toast，回执=次数/tokens/分钟/章号）。
-                #   max_calls          章周期物理调用次数（网关回了 usage 的响应记
-                #                      一次，W-4 白付的 empty/abort/retry 同样计入）
-                #   max_total_tokens   章周期累计 tokens（in+out，网关实报口径）
-                #   max_single_tokens  单次响应 tokens 峰值上限（in+out）
-                #   max_minutes        章周期耗时硬顶（墙钟）
-                # 全部可配；0/负值=该轴不设限。出厂值=AINW 宪法原值（32/147456/
-                # 32768/60）。
-                "gen_budget": {"max_calls": 32, "max_total_tokens": 147456,
-                               "max_single_tokens": 32768, "max_minutes": 60}},
+                # 0.21.0 校准：推理模型（思考占比 66–89%）在旧 147k/32k 下 98.2% 章节误熔断，
+                # 默认抬升至 262144/65536；仍可经 config 全量覆盖（0/负值=不设限）。
+                "gen_budget": {"max_calls": 32, "max_total_tokens": 262144,
+                               "max_single_tokens": 65536, "max_minutes": 60}},
     # 成本实验开关区（A/B 用，缺省全关；开=请求体字节变化，做对照实验的公共前提
     # 是「关态与旧版逐字节一致」）
     "cost": {"a8_opening_compress": False},    # A8 开幕轮密度压缩（L5-A1）：与 system

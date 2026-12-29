@@ -38,6 +38,10 @@ def slot_connection(cfg: dict, slot: str) -> dict:
     ①出厂默认槽位指向 Flash（新用户未做选择时，替选推荐项而非 Pro）；
     ②清算自动升级由 gates.audit_strict_tier 独立把关（缺省关=不升级）。"""
     conn = find_connection(cfg, cfg.get("slots", {}).get(slot, ""))
+    if not conn and slot:
+        # 0.21.0 V4 修复：阶段级路由 UI 写侧将 conn_id 直接存入 stage_params[phase].slot，
+        # 兼容直接按 conn_id 命中连接，避免静默回退到写作槽。
+        conn = find_connection(cfg, slot)
     if not conn:
         conn = find_connection(cfg, cfg.get("slots", {}).get(SLOT_WRITING, ""))
     if not conn and cfg.get("connections"):

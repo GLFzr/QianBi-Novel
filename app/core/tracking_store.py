@@ -220,22 +220,23 @@ def load_foreshadow(proj: str) -> dict:
 
 
 def apply_foreshadow_upserts(proj: str, upserts: list) -> list:
-    """伏笔按名称键 upsert（同名以本章最后一次写入生效）。返回变更名列表"""
+    """伏笔按归一化名称键 upsert（防标点/空白微差产生重复行）。返回变更名列表"""
     data = load_foreshadow(proj)
     rows = data.setdefault("rows", [])
-    index = {r.get("伏笔"): r for r in rows}
+    index = {_norm_name(str(r.get("伏笔") or "")): r for r in rows if _norm_name(str(r.get("伏笔") or ""))}
     changed = []
     for u in upserts or []:
         name = str(u.get("伏笔") or "").strip()
-        if not name:
+        nkey = _norm_name(name)
+        if not name or not nkey:
             continue
         row = {k: str(u.get(k) or "") for k in _FORESHADOW_COLS}
         row["伏笔"] = name
-        if name in index:
-            index[name].update({k: v for k, v in row.items() if v})
+        if nkey in index:
+            index[nkey].update({k: v for k, v in row.items() if v})
         else:
             rows.append(row)
-            index[name] = row
+            index[nkey] = row
         if name not in changed:
             changed.append(name)
     _write_json(_sidecar_path(proj, "伏笔表"), data)
@@ -668,3 +669,67 @@ def render_for_outline(proj: str, max_chars: int = 1200) -> str:
         out.append(ln)
         used += len(ln)
     return "\n".join(out)
+
+
+# ---------------- 0.21.0 时间线单调时钟校验与伏笔归档压缩（T1 / T4） ----------------
+
+_TL_DAY_RE = re.compile(r"第\s*(\d+)\s*日")
+
+
+def detect_timeline_monotonic_error(existing_md: str, new_rows: list,
+                                    chapter_num: int) -> str:
+    """检查新增时间线行是否出现「故事日数倒退」「批内倒退」或「误把章号当故事日数」（T1）。
+
+    仅扫描时间线表格首列（故事内时间），避免事件描述列里的「定于第30日交付」毒死基准。
+    """
+    prev_days = []
+    for line in (existing_md or "").splitlines():
+        s = line.strip()
+        if s.startswith("|") and s.endswith("|") and not (set(s.replace("|", "").strip()) <= {"-", ":", " "}):
+            first_col = s.strip("|").split("|")[0].strip()
+            m0 = _TL_DAY_RE.search(first_col)
+            if m0:
+                prev_days.append(int(m0.group(1)))
+    max_prev = max(prev_days) if prev_days else 0
+    seen_max = max_prev
+    for r in new_rows or []:
+        t_val = str((r or {}).get("故事内时间", "") if isinstance(r, dict) else r)
+        m = _TL_DAY_RE.search(t_val)
+        if not m:
+            continue
+        day = int(m.group(1))
+        if seen_max > 0 and day < seen_max:
+            return f"时间线故事日倒退（已有第{seen_max}日，新行出现第{day}日）"
+        if chapter_num >= 8 and day == chapter_num and seen_max > 0 and day - seen_max >= 6:
+            return f"疑似将章号 {chapter_num} 误填为故事日数（第{seen_max}日→第{day}日）"
+        seen_max = max(seen_max, day)
+    return ""
+
+
+def compact_and_archive_foreshadow(proj: str, active_cap: int = 40) -> dict:
+    """归档已回收/已失效伏笔至 `追踪/伏笔归档.json`，保持活跃表有界（T4）"""
+    data = load_foreshadow(proj)
+    rows = data.get("rows") or []
+    active, archived = [], []
+    for r in rows:
+        st_val = str(r.get("状态") or "").strip()
+        if st_val in _TERMINAL:
+            archived.append(r)
+        else:
+            active.append(r)
+    if archived:
+        arc_path = _sidecar_path(proj, "伏笔归档")
+        old_arc = _read_json(arc_path) or {"version": 1, "rows": []}
+        old_names = {x.get("伏笔") for x in old_arc.get("rows") or [] if isinstance(x, dict)}
+        for r in archived:
+            if r.get("伏笔") not in old_names:
+                old_arc.setdefault("rows", []).append(r)
+                old_names.add(r.get("伏笔"))
+        _write_json(arc_path, old_arc)
+        data["rows"] = active
+        _write_json(_sidecar_path(proj, "伏笔表"), data)
+    return {
+        "active": len(active),
+        "archived_now": len(archived),
+        "over_cap": len(active) > active_cap,
+    }

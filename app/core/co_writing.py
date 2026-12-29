@@ -378,3 +378,42 @@ class CoWriting:
                       if project.is_chapter_locked(self.proj, n)]
             return SOFT_HANDOFF if locked else SOFT_OFF
         return SOFT_OFF
+
+
+# ---------- 0.21.0 Discussion #1 核心底座（E5） ----------
+
+def scoped_prose_transcript_key(chapter_num: int) -> str:
+    """按章隔离的共写讨论转写键（cw_prose_chN），避免跨章讨论污染当前章"""
+    try:
+        n = 1 if isinstance(chapter_num, bool) else int(chapter_num or 1)
+    except (TypeError, ValueError):
+        n = 1
+    return f"{st.STAGE_CW_PROSE}_ch{max(1, n)}"
+
+
+def set_cw_turn_mode(state: dict, mode: str) -> str:
+    """显式执行态：discuss（只讨论不改稿） / write（允许写改稿）；脏值回落 discuss"""
+    cw = st.ensure_cw(state)
+    norm = "write" if str(mode or "").strip().lower() == "write" else "discuss"
+    cw["turn_mode"] = norm
+    return norm
+
+
+def get_cw_turn_mode(state: dict) -> str:
+    return "write" if st.ensure_cw(state).get("turn_mode") == "write" else "discuss"
+
+
+def external_file_changed(path: str, known_mtime: float, known_sha: str = "") -> dict:
+    """检测磁盘 `.md` 文件是否被外部编辑器修改，供共写端提示重载而不覆盖手改"""
+    import hashlib
+    if not path or not os.path.isfile(path):
+        return {"changed": False, "mtime": 0.0, "sha": ""}
+    try:
+        mt = os.path.getmtime(path)
+        with open(path, "rb") as f:
+            sha = hashlib.sha256(f.read()).hexdigest()[:16]
+    except OSError:
+        return {"changed": False, "mtime": known_mtime, "sha": known_sha}
+    changed = (bool(known_sha) and sha != known_sha) or (
+        not known_sha and known_mtime > 0 and abs(mt - known_mtime) > 0.001)
+    return {"changed": bool(changed), "mtime": mt, "sha": sha}

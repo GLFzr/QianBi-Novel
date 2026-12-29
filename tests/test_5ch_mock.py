@@ -79,7 +79,7 @@ class MockClient:
     def chat_stream(self, prompt, on_chunk=None, on_reasoning=None, **kw):
         return self._dispatch(prompt, on_chunk)
 
-    def chat(self, prompt):
+    def chat(self, prompt, **kw):
         return self._dispatch(prompt, None)
 
     def _dispatch(self, prompt, on_chunk):
@@ -95,17 +95,17 @@ class MockClient:
             text = MOCK_CORE_SETTING
         elif p_short.startswith("你是网络小说结构设计师"):
             text = MOCK_VOLUME_OUTLINE
-        elif "网络小说细纲设计师" in p_short or "为第" in p_short:
-            m = re.search(r"为第\s*(\d+)\s*章", prompt)
-            n = m.group(1) if m else "1"
-            text = f"### 第{n}章 测试章名{n}\n- 章名：测试章名{n}\n- 核心事件：主角打脸反派\n- 字数：3000\n- 故事内容：主角在集市打脸王麻子"
+        elif "网络小说细纲设计师" in prompt or "为第" in p_short:
+            m = re.search(r"为第\s*(\d+)\s*章|起始章[：:\s]*(\d+)|第\s*(\d+)\s*[-~]\s*\d+\s*章", prompt)
+            n = next((g for g in m.groups() if g), "1") if m else "1"
+            text = f"===第{n}章===\n### 第{n}章 测试章名{n}\n- 章名：测试章名{n}\n- 核心事件：主角打脸反派\n- 字数：3000\n- 故事内容：主角在集市打脸王麻子"
         elif "扩写到接近目标字数" in prompt or "请扩写" in prompt:
             m = re.search(r"第\s*(\d+)\s*章", prompt)
             n = m.group(1) if m else "1"
             text = MOCK_PROSE_TEMPLATE.format(n=n) + "\n\n补充内容。\n" * 200
-        elif "网络小说叙事写手" in p_short or "根据细纲与上下文写作" in p_short:
-            m = re.search(r"第\s*(\d+)\s*章", prompt)
-            n = m.group(1) if m else "1"
+        elif "网络小说叙事写手" in prompt or "根据细纲与上下文写作" in prompt:
+            m = re.search(r"###\s*第\s*(\d+)\s*章|创作第\s*(\d+)\s*章|写第\s*(\d+)\s*章|第\s*(\d+)\s*章正文", prompt)
+            n = next((g for g in m.groups() if g), "1") if m else "1"
             text = MOCK_PROSE_TEMPLATE.format(n=n)
         elif "压缩" in prompt and "请压缩" in prompt:
             m = re.search(r"第\s*(\d+)\s*章", prompt)
@@ -272,7 +272,7 @@ def test_5ch_pipeline():
         import traceback
         traceback.print_exc()
         print(f"  ✗ exception: {e}")
-        return False
+        raise
 
     # 验证 v2 9 套预设已加载
     from app.presets import list_presets
@@ -321,14 +321,14 @@ def test_5ch_pipeline():
     assert "review" in slots_called, f"review 槽未用过：{slots_called}"
     print(f"  ✓ 3 槽位 (writing/helper/review) 全部使用: {dict(slots_called)}")
 
-    return True
-
 
 if __name__ == "__main__":
     print("== test_5ch_mock ==")
-    ok = test_5ch_pipeline()
-    if ok:
+    try:
+        test_5ch_pipeline()
         print("\n✓ All 5 chapters pipeline OK")
-    else:
+    except Exception:
         print("\n✗ Pipeline failed")
-    shutil.rmtree(_FH, ignore_errors=True)
+        raise
+    finally:
+        shutil.rmtree(_FH, ignore_errors=True)

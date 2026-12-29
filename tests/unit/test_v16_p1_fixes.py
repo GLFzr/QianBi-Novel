@@ -261,4 +261,5 @@ def test_phase_flags_default_off_when_state_wiped(tmp_path):
     proj = _proj(str(tmp_path))
     flags = ca._phase_flags({}, proj)
     assert "in_session" not in flags
-    assert flags["max_tokens"] == 8192 and flags["thinking"] == "enabled"
+    # 0.21.0：canon_audit 默认关思考（B1-B5 实测 enabled+8192 致 455 次截断空重试）
+    assert flags["max_tokens"] == 8192 and flags["thinking"] == "disabled"

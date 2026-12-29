@@ -41,6 +41,7 @@ PLAN_DOCS = (
     "docs/超级迭代蓝图_v1.md",
     "docs/2026-09-29-超级迭代深度调研_v2.md",
     "docs/0.20.2_裁决记录.md",
+    "docs/分环节产物契约与验收标准_v1.md",   # 契约规范草案，引用待立项夹具 docs/fixtures/a3_*.md
 )
 
 

@@ -146,12 +146,31 @@ def _is_placeholder(para: str) -> bool:
     return any(mark in para for mark in _PLACEHOLDER_MARKS)
 
 
+_SYS_META_LINE_RE = re.compile(r"^\s*(?:\[(?:摘要级|系统|状态|提示)|本案第\s*\d+\s*日|主线第\s*\d+\s*日)")
+
+
+def _is_polluted_sample(para: str) -> bool:
+    """0.21.0：过滤系统方括号元数据/时间戳元话语，防污染文风基准（如 B3 ch1）。"""
+    p = (para or "").strip()
+    return bool(_SYS_META_LINE_RE.search(p)) or ("[摘要级记忆消耗" in p)
+
+
 def _filled_paras(section_body: str) -> list:
-    """节体 → 已填正文段列表（跳过空段与占位段，保持行序）"""
+    """节体 → 已填正文段列表（跳过空段、占位段；对含系统方括号标签的长段仅剥标签保正文）"""
     if not section_body:
         return []
-    return [p.strip() for p in section_body.splitlines()
-            if p.strip() and not _is_placeholder(p)]
+    out = []
+    for raw in section_body.splitlines():
+        p = raw.strip()
+        if not p or _is_placeholder(p):
+            continue
+        if _is_polluted_sample(p):
+            cleaned = re.sub(r"\[摘要级记忆消耗[^\]]*\]|【摘要级记忆消耗[^】]*】", "", p).strip()
+            if cleaned and not _is_polluted_sample(cleaned) and len(cleaned) >= 40:
+                out.append(cleaned)
+            continue
+        out.append(p)
+    return out
 
 
 def _trim_sentences(para: str, room: int) -> str:
@@ -193,13 +212,19 @@ def _join_within(paras: list, max_chars: int) -> str:
 
 # ---------------- 模块 1：文风基准四件套 ----------------
 
-def ensure_file(proj: str) -> str:
-    """文件不存在时创建模板并返回全文；存在则返回全文（幂等，不改用户内容）"""
+def ensure_file(proj: str, genre: str = "") -> str:
+    """文件不存在时创建模板（可选按题材填入冷启动范段指引）并返回全文；存在则返回全文"""
     path = _anchor_path(proj)
     if os.path.exists(path):
         return _read_doc(proj)
-    project.write_file(path, _TEMPLATE)
-    return _TEMPLATE
+    content = _TEMPLATE
+    if genre:
+        content = content.replace(
+            "- 叙述距离：贴身第三人称",
+            f"- 叙述距离：贴身第三人称\n- 题材基调：{genre}（均段 40-65 字，动作/对话/场景交替）",
+        )
+    project.write_file(path, content)
+    return content
 
 
 def anchor_text(proj: str, max_chars: int = 1200) -> str:
@@ -239,7 +264,7 @@ def backfill_from_chapter(proj: str, num: int) -> bool:
     except (OSError, ValueError):
         return False
     paras = [ln.strip() for ln in (text or "").splitlines()
-             if ln.strip() and not ln.strip().startswith("#")]
+             if ln.strip() and not ln.strip().startswith("#") and not _is_polluted_sample(ln)]
     if not paras:
         return False
     ensure_file(proj)                      # 文件/节缺失先补模板（幂等）

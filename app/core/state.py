@@ -222,10 +222,37 @@ def mark_chapter_need_human(proj: str, state: dict, num: int):
     save_state(proj, state)
 
 
+def clear_chapter_need_human(proj: str, state: dict, num: int) -> bool:
+    """0.21.0 V2 修复：清除某章的「需人工」标记（收敛/定稿通过/人工确认已修时调用）。"""
+    nhh = state.get("chapter_need_human") or {}
+    key = str(num)
+    if key in nhh:
+        nhh.pop(key, None)
+        state["chapter_need_human"] = nhh
+        save_state(proj, state)
+        return True
+    return False
+
+
 def is_chapter_need_human(state: dict, num: int) -> bool:
     """查询某章是否已标 human（流水线跳过）"""
     nhh = state.get("chapter_need_human") or {}
     return str(num) in nhh
+
+
+def stamp_review_version(proj: str, state: dict, num: int, prose_sha: str,
+                         verdict: str) -> dict:
+    """0.21.0 E5（Discussion #1）：记录审校结论对应的正文版本戳，避免改稿后看旧结论。"""
+    import datetime
+    stamps = state.setdefault("cw_review_stamps", {})
+    entry = {
+        "prose_sha": str(prose_sha or "")[:16],
+        "verdict": str(verdict or ""),
+        "ts": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    stamps[str(num)] = entry
+    save_state(proj, state)
+    return entry
 
 
 def _chapter_prose_path(proj: str, num: int):
